@@ -181,9 +181,21 @@ export class ImageWidget extends RevealWidget {
   }
 }
 
-function tableElement(rows: TableRow[], macros: Record<string, string>, macrosKey: string): HTMLElement {
+export interface TableSpec {
+  rows: TableRow[]
+  colAligns?: ('left' | 'center' | 'right')[]
+  hasRules?: boolean
+}
+
+function tableElement(
+  rows: TableRow[],
+  macros: Record<string, string>,
+  macrosKey: string,
+  colAligns?: ('left' | 'center' | 'right')[],
+  hasRules = false
+): HTMLElement {
   const table = document.createElement('table')
-  table.className = 'cm-v-table'
+  table.className = `cm-v-table${hasRules ? ' ruled' : ' borderless'}`
   const body = document.createElement('tbody')
   for (const row of rows) {
     if (row.cells.length === 0) {
@@ -193,12 +205,15 @@ function tableElement(rows: TableRow[], macros: Record<string, string>, macrosKe
     }
     const tr = document.createElement('tr')
     if (row.ruleAbove) tr.className = 'rule-above'
+    let colIdx = 0
     for (const cell of row.cells) {
       const td = document.createElement('td')
       if (cell.span > 1) td.colSpan = cell.span
-      if (cell.align) td.style.textAlign = cell.align
+      const align = cell.align ?? colAligns?.[colIdx]
+      if (align) td.style.textAlign = align
       td.innerHTML = renderInline(cell.tex, macros, macrosKey)
       tr.appendChild(td)
+      colIdx += cell.span
     }
     body.appendChild(tr)
   }
@@ -209,6 +224,8 @@ function tableElement(rows: TableRow[], macros: Record<string, string>, macrosKe
 export class TableWidget extends RevealWidget {
   constructor(
     readonly rows: TableRow[],
+    readonly colAligns: ('left' | 'center' | 'right')[] | undefined,
+    readonly hasRules: boolean,
     readonly macros: Record<string, string>,
     readonly macrosKey: string,
     revealAt: number
@@ -217,13 +234,18 @@ export class TableWidget extends RevealWidget {
   }
 
   eq(other: TableWidget): boolean {
-    return other.macrosKey === this.macrosKey && JSON.stringify(other.rows) === JSON.stringify(this.rows)
+    return (
+      other.macrosKey === this.macrosKey &&
+      other.hasRules === this.hasRules &&
+      JSON.stringify(other.colAligns) === JSON.stringify(this.colAligns) &&
+      JSON.stringify(other.rows) === JSON.stringify(this.rows)
+    )
   }
 
   toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement('div')
-    wrap.className = 'cm-v-table-wrap'
-    wrap.appendChild(tableElement(this.rows, this.macros, this.macrosKey))
+    wrap.className = `cm-v-table-wrap${this.hasRules ? ' ruled' : ' borderless'}`
+    wrap.appendChild(tableElement(this.rows, this.macros, this.macrosKey, this.colAligns, this.hasRules))
     return this.attach(wrap, view)
   }
 
@@ -235,7 +257,7 @@ export class TableWidget extends RevealWidget {
 export interface FloatContent {
   kind: 'figure' | 'table'
   graphics: { path: string; options: string }[]
-  tables: TableRow[][]
+  tables: TableSpec[]
   caption: string | null
   label: string | null
 }
@@ -273,7 +295,7 @@ export class FloatWidget extends RevealWidget {
     const media = document.createElement('div')
     media.className = 'cm-v-float-media'
     for (const g of this.content.graphics) media.appendChild(imageElement(g.path, g.options, this.images))
-    for (const t of this.content.tables) media.appendChild(tableElement(t, this.macros, this.macrosKey))
+    for (const t of this.content.tables) media.appendChild(tableElement(t.rows, this.macros, this.macrosKey, t.colAligns, t.hasRules))
     if (media.childNodes.length) fig.appendChild(media)
     if (cap && this.content.kind === 'figure') fig.appendChild(cap)
     return this.attach(fig, view)
@@ -385,13 +407,14 @@ export class CommentWidget extends RevealWidget {
   constructor(
     readonly text: string,
     readonly wholeLine: boolean,
+    readonly banner: boolean,
     revealAt: number
   ) {
     super(revealAt)
   }
 
   eq(other: CommentWidget): boolean {
-    return other.text === this.text && other.wholeLine === this.wholeLine
+    return other.text === this.text && other.wholeLine === this.wholeLine && other.banner === this.banner
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -399,11 +422,116 @@ export class CommentWidget extends RevealWidget {
     // Strip the %s and the runs of dashes, equals signs or stars that frame section comments.
     const body = this.text.replace(/^%+/, '').trim()
     const label = body.replace(/^[-=*#~_]{3,}\s*/, '').replace(/\s*[-=*#~_]{3,}$/, '').trim()
-    const divider = this.wholeLine && label !== body
+    const divider = this.wholeLine && (this.banner || label !== body)
     el.className = `cm-v-comment${divider ? ' divider' : ''}${divider && !label ? ' rule' : ''}`
     el.textContent = divider ? label : body
     el.title = 'Comment (not printed)'
     return this.attach(el, view)
+  }
+}
+
+/** Crisp horizontal rule for `\rule[...]{w}{h}` and `\hrule`. */
+export class RuleWidget extends RevealWidget {
+  constructor(
+    readonly width: string | undefined,
+    revealAt: number
+  ) {
+    super(revealAt)
+  }
+
+  eq(other: RuleWidget): boolean {
+    return other.width === this.width
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement('div')
+    wrap.className = 'cm-v-rule-wrap'
+    const hr = document.createElement('hr')
+    hr.className = 'cm-v-rule'
+    const frac = this.width ? /^([\d.]+)\s*\\(?:line|text|column)width$/.exec(this.width)?.[1] : undefined
+    if (frac) hr.style.width = `${Math.min(100, Math.max(10, Number(frac) * 100))}%`
+    wrap.appendChild(hr)
+    return this.attach(wrap, view)
+  }
+}
+
+/** Quiet editorial framing for `\begin{titlepage}` / `\end{titlepage}` without thick blockquote bars. */
+export class TitlepageDividerWidget extends RevealWidget {
+  constructor(
+    readonly edge: 'start' | 'end',
+    revealAt: number
+  ) {
+    super(revealAt)
+  }
+
+  eq(other: TitlepageDividerWidget): boolean {
+    return other.edge === this.edge
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const el = document.createElement('div')
+    el.className = `cm-v-titlepage-edge cm-v-titlepage-${this.edge}`
+    if (this.edge === 'start') {
+      const tag = document.createElement('span')
+      tag.textContent = 'Title page'
+      el.appendChild(tag)
+    }
+    return this.attach(el, view)
+  }
+}
+
+/** Clickable inline card for `\input{...}`, `\include{...}`, and `\subfile{...}`. */
+export class IncludeWidget extends RevealWidget {
+  constructor(
+    readonly command: 'input' | 'include' | 'subfile',
+    readonly target: string,
+    readonly onOpen: ((target: string) => void) | undefined,
+    revealAt: number
+  ) {
+    super(revealAt)
+  }
+
+  eq(other: IncludeWidget): boolean {
+    return other.command === this.command && other.target === this.target
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const card = document.createElement('div')
+    card.className = 'cm-v-include'
+    const displayPath = /\.[A-Za-z0-9]+$/.test(this.target) ? this.target : `${this.target}.tex`
+
+    const openBtn = document.createElement('button')
+    openBtn.type = 'button'
+    openBtn.className = 'cm-v-include-open'
+    openBtn.title = `Open ${displayPath}`
+    openBtn.innerHTML = `<span class="cm-v-include-arrow">↗</span><span class="cm-v-include-path">${escapeHtml(displayPath)}</span>`
+    openBtn.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (this.onOpen) this.onOpen(this.target)
+    })
+
+    const editBtn = document.createElement('button')
+    editBtn.type = 'button'
+    editBtn.className = 'cm-v-include-edit'
+    editBtn.textContent = `\\${this.command}`
+    editBtn.title = 'Edit LaTeX command'
+    editBtn.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      e.stopPropagation()
+      try {
+        view.dispatch({ selection: { anchor: view.posAtDOM(card) + 1 } })
+      } catch {
+        view.dispatch({ selection: { anchor: this.revealAt + 1 } })
+      }
+      view.focus()
+    })
+
+    card.appendChild(openBtn)
+    card.appendChild(editBtn)
+    return card
   }
 }
 

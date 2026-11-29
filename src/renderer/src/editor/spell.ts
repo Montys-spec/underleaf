@@ -1,6 +1,6 @@
 import { StateEffect, type Extension, RangeSetBuilder } from '@codemirror/state'
 import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view'
-import { blockExclusions, proseWords } from '@shared/spellScan'
+import { blockExclusions, proseWordTokens } from '@shared/spellScan'
 
 /** Dispatch this to recompute spelling marks, e.g. after toggling the feature or adding a word. */
 export const refreshSpelling = StateEffect.define<null>()
@@ -34,10 +34,9 @@ function isMarked(lang: string | null, word: string): boolean {
 /** The misspelled word at a document position, if any. */
 export function misspelledWordAt(view: EditorView, pos: number, lang: string | null): { from: number; to: number; word: string } | null {
   const line = view.state.doc.lineAt(pos)
-  for (const [s, e] of proseWords(line.text)) {
-    if (pos >= line.from + s && pos <= line.from + e) {
-      const word = line.text.slice(s, e)
-      return isMarked(lang, word) ? { from: line.from + s, to: line.from + e, word } : null
+  for (const tok of proseWordTokens(line.text)) {
+    if (pos >= line.from + tok.from && pos <= line.from + tok.to) {
+      return isMarked(lang, tok.word) ? { from: line.from + tok.from, to: line.from + tok.to, word: tok.word } : null
     }
   }
   return null
@@ -49,7 +48,8 @@ export function misspelledWordAt(view: EditorView, pos: number, lang: string | n
  */
 export function proseSample(text: string, maxWords = 400): string {
   const begin = text.search(/\\begin\s*\{document\}/)
-  const lines = (begin === -1 ? text : text.slice(begin)).split('\n').map((line) => proseWords(line).map(([s, e]) => line.slice(s, e)))
+  const body = begin === -1 ? text : text.slice(begin)
+  const lines = body.split('\n').map((line) => proseWordTokens(line).map((t) => t.word))
   const long = lines.filter((w) => w.length >= 8)
   const words = (long.flat().length >= 20 ? long : lines).flat()
   return words.slice(0, maxWords).join(' ')
@@ -100,13 +100,12 @@ export function spellChecker(isEnabled: () => boolean, getLang: LanguageGetter):
             // Visible ranges can share a line around folds; marks must be added in order.
             if (line.number <= lastLine) continue
             lastLine = line.number
-            for (const [s, e] of proseWords(line.text)) {
-              const start = line.from + s
+            for (const tok of proseWordTokens(line.text)) {
+              const start = line.from + tok.from
               if (this.excluded(start)) continue
-              const word = line.text.slice(s, e)
-              const known = cache.get(key(lang, word))
-              if (known === undefined) unknown.add(word)
-              else if (known && !ignored.has(word)) builder.add(start, line.from + e, mark)
+              const known = cache.get(key(lang, tok.word))
+              if (known === undefined) unknown.add(tok.word)
+              else if (known && !ignored.has(tok.word)) builder.add(start, line.from + tok.to, mark)
             }
           }
         }

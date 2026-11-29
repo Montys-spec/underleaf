@@ -3,11 +3,11 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { latexmkEntries, parseLatexLog } from '../shared/logParser.ts'
 import { compileHints, extractPreambleInfo } from '../shared/texScan.ts'
-import type { CompileResult, CompileStageEvent, Compiler } from '../shared/types.ts'
+import type { CompileResult, CompileStageEvent, ResolvedCompiler } from '../shared/types.ts'
 import { atomicCopyFile, mapLimit, type Project } from './project.ts'
 import { TOOL_ENV } from './tools.ts'
 
-const ENGINE_FLAG: Record<Compiler, string> = {
+const ENGINE_FLAG: Record<ResolvedCompiler, string> = {
   pdflatex: '-pdf',
   xelatex: '-pdfxe',
   lualatex: '-pdflua'
@@ -291,7 +291,7 @@ async function preambleNeedsUnicode(project: Project, mainFile: string): Promise
  * - `% !TEX program`, or packages such as fontspec (in mainFile or its inputted preamble)
  *   override the project's engine when pdflatex is selected.
  */
-export async function resolveTarget(project: Project, activeFile?: string): Promise<{ mainFile: string; compiler: Compiler }> {
+export async function resolveTarget(project: Project, activeFile?: string): Promise<{ mainFile: string; compiler: ResolvedCompiler }> {
   const read = (rel: string) => fs.readFile(project.resolve(rel), 'utf8').then(compileHints, () => null)
   let mainFile = project.settings.mainFile
   const mode = project.settings.compileTargetMode ?? 'auto'
@@ -305,16 +305,18 @@ export async function resolveTarget(project: Project, activeFile?: string): Prom
     }
   }
   const hints = await read(mainFile)
-  const fallback = project.settings.compiler
+  const configured = project.settings.compiler ?? 'auto'
+  const autoOrPdf = configured === 'auto' || configured === 'pdflatex'
   let needsUnicode = Boolean(hints?.needsUnicodeEngine)
-  if (!needsUnicode && !hints?.engine && fallback === 'pdflatex') {
+  if (!needsUnicode && !hints?.engine && autoOrPdf) {
     needsUnicode = await preambleNeedsUnicode(project, mainFile)
   }
-  const compiler = hints?.engine ?? (needsUnicode && fallback === 'pdflatex' ? 'xelatex' : fallback)
+  const compiler: ResolvedCompiler =
+    hints?.engine ?? (autoOrPdf ? (needsUnicode ? 'xelatex' : 'pdflatex') : configured)
   return { mainFile, compiler }
 }
 
-function failure(started: number, mainFile: string, compiler: Compiler, message: string): CompileResult {
+function failure(started: number, mainFile: string, compiler: ResolvedCompiler, message: string): CompileResult {
   return {
     status: 'failure',
     hasPdf: false,

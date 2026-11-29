@@ -6,7 +6,7 @@ import type { LspOptions, MenuCommand, ProjectInfo, ProjectSettings, RecentProje
 import { CompileRunner } from './compiler'
 import { gitCommit, gitDiff, gitDiscard, gitIgnorePattern, gitInit, gitPull, gitPush, gitStage, gitStatus, gitUnstage } from './git'
 import { TexlabBridge } from './lsp'
-import { atomicWriteFile, Project } from './project'
+import { atomicCopyFile, atomicWriteFile, Project } from './project'
 import { projectOutline, projectPreambleContext, projectSymbols, replaceInProject, searchProject, wordCount } from './projectTools'
 import { SpellService } from './spell'
 import { forwardSearch, inverseSearch } from './synctex'
@@ -376,6 +376,20 @@ function registerIpc(): void {
     if (res.canceled || !res.filePath) return null
     await fs.copyFile(src, res.filePath)
     return res.filePath
+  })
+  ipcMain.handle('compile:savePdfNow', async () => {
+    const p = requireProject()
+    const src = pdfPath(p)
+    if (!existsSync(src)) throw new Error('There is no compiled PDF yet. Compile the project first.')
+    const texRel = activeBuiltFile(p)
+    const texAbs = p.resolve(texRel)
+    const job = path.basename(texAbs, path.extname(texAbs))
+    const destAbs = path.join(path.dirname(texAbs), `${job}.pdf`)
+    const destRel = p.relative(destAbs)
+    p.markOwnWrite(destRel)
+    await atomicCopyFile(src, destAbs)
+    p.markOwnWrite(destRel)
+    return { path: destRel }
   })
   ipcMain.handle('synctex:forward', (_e, rel: string, line: number, column: number) => {
     const p = requireProject()

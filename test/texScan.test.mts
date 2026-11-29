@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { blockExclusions, countProseWords, proseWords } from '../src/shared/spellScan.ts'
+import { blockExclusions, countProseWords, proseWords, proseWordTokens } from '../src/shared/spellScan.ts'
 import { compileHints, documentLanguage, extractPreambleInfo, findLabels, findLatexFoldEndLine, findOutline, parseBibEntries, plainTitle } from '../src/shared/texScan.ts'
 
 const words = (line: string) => proseWords(line).map(([s, e]) => line.slice(s, e))
@@ -81,6 +81,17 @@ test('spell scanning handles \\verb delimiters, commented \\end, and multi-line 
   assert.ok(!covered('paragraph', multiMath, multiBlocks))
 
   assert.equal(countProseWords('\\begin{document}\nHello world $x + y$ \\verb|skipme|.\n\\end{document}'), 2)
+})
+
+test('spell scanning decodes LaTeX accent escapes into single Unicode words', () => {
+  const line = 'Sylter Spezialit\\"aten f\\"{u}r M{\\"u}ller im Caf\\\'e an der Stra\\ss{}e'
+  const tokens = proseWordTokens(line)
+  assert.deepEqual(
+    tokens.map((t) => t.word),
+    ['Sylter', 'Spezialitäten', 'für', 'Müller', 'im', 'Café', 'an', 'der', 'Straße']
+  )
+  const sp = tokens.find((t) => t.word === 'Spezialitäten')!
+  assert.equal(line.slice(sp.from, sp.to), 'Spezialit\\"aten')
 })
 
 test('parseBibEntries handles indented @ entries and escaped quotes', () => {

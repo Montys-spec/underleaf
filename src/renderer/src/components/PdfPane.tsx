@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
-import type { CompileResult, CompileTargetMode, Compiler, LogEntry, SyncTexBox } from '@shared/types'
+import type { CompileResult, LogEntry, SyncTexBox } from '@shared/types'
 import { PdfRenderer } from '../pdf/PdfRenderer'
 import { setPrefs, usePrefs } from '../prefs'
 import { LogPanel } from './LogPanel'
@@ -10,6 +10,7 @@ import {
   ChevronDownIcon,
   CloseIcon,
   DownIcon,
+  DownloadIcon,
   ExternalIcon,
   FitIcon,
   FitPageIcon,
@@ -35,23 +36,18 @@ interface Props {
   zoomRequest: ZoomRequest | null
   syncRequest: SyncRequest | null
   pdfSearchSeq: number
-  compiler: Compiler
   draftMode: boolean
-  compileTargetMode: CompileTargetMode
   onCompile: () => void
   onStop: () => void
   onClearCache: () => void
-  onSetCompiler: (c: Compiler) => void
-  onToggleDraft: (draft: boolean) => void
-  onSetTargetMode: (mode: CompileTargetMode) => void
+  onOpenSettings: () => void
+  onSavePdfNow: () => void
   onToggleLogs: () => void
   onJump: (entry: LogEntry) => void
   onOpenExternal: () => void
   onSyncToPdf: () => void
   onSyncToCode: (page: number, x: number, y: number) => void
 }
-
-const COMPILER_LABEL: Record<Compiler, string> = { pdflatex: 'pdfLaTeX', xelatex: 'XeLaTeX', lualatex: 'LuaLaTeX' }
 
 export const PdfPane = memo(function PdfPane(props: Props) {
   const { pdfUrl, compiling, compileStage, result, showLogs } = props
@@ -231,24 +227,8 @@ export const PdfPane = memo(function PdfPane(props: Props) {
               {menuItem('On', () => setPrefs({ autoCompile: true }), prefs.autoCompile)}
               {menuItem('Off', () => setPrefs({ autoCompile: false }), !prefs.autoCompile)}
               <div className="menu-sep" />
-              <div className="menu-label">Draft mode (fast single pass)</div>
-              {menuItem('On', () => props.onToggleDraft(true), props.draftMode)}
-              {menuItem('Off', () => props.onToggleDraft(false), !props.draftMode)}
-              <div className="menu-sep" />
-              <div className="menu-label">Compile target</div>
-              {menuItem('Auto (active standalone or main)', () => props.onSetTargetMode('auto'), props.compileTargetMode === 'auto')}
-              {menuItem('Always main document', () => props.onSetTargetMode('main'), props.compileTargetMode === 'main')}
-              <div className="menu-sep" />
-              <div className="menu-label">Save PDF next to the .tex file</div>
-              {menuItem('On', () => setPrefs({ savePdf: true }), prefs.savePdf)}
-              {menuItem('Off', () => setPrefs({ savePdf: false }), !prefs.savePdf)}
-              <div className="menu-sep" />
-              <div className="menu-label">Compiler</div>
-              {(Object.keys(COMPILER_LABEL) as Compiler[]).map((c) => (
-                <div key={c}>{menuItem(COMPILER_LABEL[c], () => props.onSetCompiler(c), props.compiler === c)}</div>
-              ))}
-              <div className="menu-sep" />
               {menuItem('Recompile from scratch', props.onClearCache)}
+              {menuItem('Build settings…', props.onOpenSettings)}
             </div>
           )}
         </div>
@@ -319,6 +299,15 @@ export const PdfPane = memo(function PdfPane(props: Props) {
               onClick={() => setPrefs({ pdfDarkMode: !prefs.pdfDarkMode })}
             >
               <MoonIcon size={15} />
+            </button>
+            <button
+              className="btn btn-ghost pdf-save-btn"
+              title="Save compiled PDF next to its .tex file"
+              disabled={!pdfUrl}
+              onClick={props.onSavePdfNow}
+            >
+              <DownloadIcon size={14} />
+              <span>Save PDF</span>
             </button>
             <button className="icon-btn" title="Open in Preview" onClick={props.onOpenExternal}>
               <ExternalIcon />

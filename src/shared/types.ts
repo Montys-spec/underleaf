@@ -1,4 +1,5 @@
-export type Compiler = 'pdflatex' | 'xelatex' | 'lualatex'
+export type ResolvedCompiler = 'pdflatex' | 'xelatex' | 'lualatex'
+export type Compiler = 'auto' | ResolvedCompiler
 
 export type CompileTargetMode = 'auto' | 'main'
 
@@ -83,7 +84,7 @@ export interface CompileResult {
   /** The document that was built: the open file when it is a complete document, else the main file. */
   mainFile: string
   /** The engine used, after `% !TEX program` and package checks. */
-  compiler: Compiler
+  compiler: ResolvedCompiler
   /** Where the PDF was copied next to its source, relative to the project root. */
   savedPdf?: string
 }
@@ -233,6 +234,8 @@ export interface UnderleafApi {
   getPdfUrl(): Promise<string | null>
   openPdfExternally(): Promise<void>
   exportPdf(): Promise<string | null>
+  /** Atomically copies the compiled PDF next to its `.tex` source file on demand. */
+  savePdfNow(): Promise<{ path: string }>
   syncForward(file: string, line: number, column: number): Promise<SyncTexBox[]>
   syncInverse(page: number, x: number, y: number): Promise<SyncTexSource | null>
   onCompileStage(cb: (stage: CompileStageEvent) => void): () => void

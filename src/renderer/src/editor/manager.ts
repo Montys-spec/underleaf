@@ -294,9 +294,14 @@ export class EditorManager {
   }
 
   /** Turns the visual editor on or off for every open LaTeX document. */
-  setVisual(enabled: boolean, images: ImageSource, getProjectMacros?: () => Record<string, string>): void {
+  setVisual(
+    enabled: boolean,
+    images: ImageSource,
+    getProjectMacros?: () => Record<string, string>,
+    onOpenInclude?: (target: string) => void
+  ): void {
     this.visualEnabled = enabled
-    this.visual = enabled ? visualEditor(images, getProjectMacros) : []
+    this.visual = enabled ? visualEditor(images, getProjectMacros, onOpenInclude) : []
     for (const path of this.docs.keys()) {
       if (!LATEX_EXT.test(path)) continue
       this.update(path, () => ({ effects: visualCompartment.reconfigure(this.visual) }))

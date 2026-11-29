@@ -1,3 +1,5 @@
+import { matchBracedLatexAccent, matchLatexAccent, matchLatexSpecialLetter } from './latexAccents.ts'
+
 /** Commands whose arguments are identifiers, paths or code rather than prose. */
 const SKIP_ALL_ARGS = new Set([
   'label', 'ref', 'eqref', 'pageref', 'autoref', 'cref', 'Cref', 'nameref', 'vref',
@@ -163,19 +165,66 @@ function skipGroup(s: string, i: number, open: string, close: string): number {
   return s.length
 }
 
-const WORD = /[\p{L}][\p{L}\p{M}'’]*/uy
+const WORD_CHUNK = /[\p{L}\p{M}'’]+/uy
+const STARTS_LETTER = /[\p{L}]/u
+
+export interface ProseWordToken {
+  from: number
+  to: number
+  /** Decoded Unicode word (e.g. `Spezialit\"aten` → `Spezialitäten`). */
+  word: string
+}
 
 /**
- * Finds prose words on one line of LaTeX: skips commands, their identifier
- * arguments, inline math, \verb|...| and comments. Returns [start, end) offsets in the line.
+ * Finds prose words on one line of LaTeX with decoded Unicode forms (handling
+ * LaTeX accent escapes like `Spezialit\"aten` as a single word `"Spezialitäten"`).
  */
-export function proseWords(line: string): [number, number][] {
-  const words: [number, number][] = []
+export function proseWordTokens(line: string): ProseWordToken[] {
+  const tokens: ProseWordToken[] = []
   const n = line.length
   let i = 0
+
+  const matchAccentPiece = (pos: number): { text: string; end: number } | null => {
+    if (line[pos] === '\\') return matchLatexAccent(line, pos) ?? matchLatexSpecialLetter(line, pos)
+    if (line[pos] === '{') return matchBracedLatexAccent(line, pos)
+    return null
+  }
+
   while (i < n) {
     const c = line[i]
     if (c === '%') break
+
+    // Try reading a prose word (which may start with a Unicode letter or a LaTeX accent escape).
+    const firstAccent = matchAccentPiece(i)
+    if (firstAccent || STARTS_LETTER.test(c)) {
+      const start = i
+      let decoded = ''
+      while (i < n) {
+        const acc = matchAccentPiece(i)
+        if (acc) {
+          decoded += acc.text
+          i = acc.end
+          continue
+        }
+        WORD_CHUNK.lastIndex = i
+        const m = WORD_CHUNK.exec(line)
+        if (m) {
+          decoded += m[0]
+          i += m[0].length
+          continue
+        }
+        break
+      }
+      // Trim trailing apostrophes from both decoded word and source range.
+      let end = i
+      while (decoded.length > 0 && (decoded.endsWith("'") || decoded.endsWith('’'))) {
+        decoded = decoded.slice(0, -1)
+        end--
+      }
+      if (decoded.length > 1) tokens.push({ from: start, to: end, word: decoded })
+      continue
+    }
+
     if (c === '\\') {
       const name = /^[a-zA-Z@]+\*?/.exec(line.slice(i + 1))?.[0]
       if (!name) {
@@ -236,17 +285,17 @@ export function proseWords(line: string): [number, number][] {
       }
       continue
     }
-    WORD.lastIndex = i
-    const m = WORD.exec(line)
-    if (m) {
-      const word = m[0].replace(/['’]+$/, '')
-      if (word.length > 1) words.push([i, i + word.length])
-      i += m[0].length
-      continue
-    }
     i++
   }
-  return words
+  return tokens
+}
+
+/**
+ * Finds prose words on one line of LaTeX: skips commands, their identifier
+ * arguments, inline math, \verb|...| and comments. Returns [start, end) offsets in the line.
+ */
+export function proseWords(line: string): [number, number][] {
+  return proseWordTokens(line).map((t) => [t.from, t.to])
 }
 
 /** Fast live prose word count for a LaTeX buffer or selection. */

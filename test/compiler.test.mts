@@ -33,6 +33,14 @@ test('resolveTarget handles auto vs main mode, subfiles, and inputted fontspec p
     // In 'main' mode, always builds project.settings.mainFile regardless of active standalone file.
     proj.settings.compileTargetMode = 'main'
     assert.deepEqual(await resolveTarget(proj, 'standalone.tex'), { mainFile: 'main.tex', compiler: 'xelatex' })
+
+    // 'auto' compiler mode: pdflatex for plain docs, xelatex for fontspec preambles, magic comment override.
+    await fs.writeFile(path.join(root, 'plain.tex'), '\\documentclass{article}\n\\begin{document}\nPlain\n\\end{document}\n')
+    proj.settings = { mainFile: 'plain.tex', compiler: 'auto', compileTargetMode: 'auto' }
+    assert.deepEqual(await resolveTarget(proj, 'plain.tex'), { mainFile: 'plain.tex', compiler: 'pdflatex' })
+    assert.deepEqual(await resolveTarget(proj, 'standalone.tex'), { mainFile: 'standalone.tex', compiler: 'lualatex' })
+    proj.settings.mainFile = 'main.tex'
+    assert.deepEqual(await resolveTarget(proj, 'chapters/ch1.tex'), { mainFile: 'main.tex', compiler: 'xelatex' })
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }

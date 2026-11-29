@@ -1,10 +1,8 @@
 import { findReferences, jumpToDefinition, renameSymbol, serverCompletionSource } from '@codemirror/lsp-client'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { documentLanguage, findOutline, type OutlineItem } from '@shared/texScan'
+import { documentLanguage, findOutline, findStructureEvents, type OutlineItem } from '@shared/texScan'
 import type {
   CompileResult,
-  CompileTargetMode,
-  Compiler,
   FileNode,
   LogEntry,
   LspStatus,
@@ -231,7 +229,8 @@ export function Workspace({ initial, onLeave }: Props) {
     scheduleAutosave: () => {},
     syncToPdf: () => {},
     contextMenu: (_pos: number, _x: number, _y: number) => {},
-    outlineChanged: () => {}
+    outlineChanged: () => {},
+    openInclude: (_target: string) => {}
   })
 
   const manager = useMemo(
@@ -272,7 +271,12 @@ export function Workspace({ initial, onLeave }: Props) {
   const setEditorMode = useCallback(
     (mode: EditorMode) => {
       setPrefs({ editorMode: mode })
-      manager.setVisual(mode === 'visual', images, () => preambleCtxRef.current.macros)
+      manager.setVisual(
+        mode === 'visual',
+        images,
+        () => preambleCtxRef.current.macros,
+        (target) => actions.current.openInclude(target)
+      )
     },
     [images, manager]
   )
@@ -837,6 +841,23 @@ export function Workspace({ initial, onLeave }: Props) {
         const path = activeRef.current
         setFileOutline(path?.endsWith('.tex') ? findOutline(manager.content(path) ?? '') : [])
       }, 300)
+    },
+    openInclude: (target: string) => {
+      const files = new Set(filesRef.current)
+      const cleaned = target.trim().replace(/^["']|["']$/g, '')
+      if (!cleaned) return
+      const dirs = [mainDirRef.current, activeRef.current ? parentDir(activeRef.current) : '']
+      const exts = /\.[A-Za-z0-9]+$/.test(cleaned) ? [''] : ['.tex', '']
+      for (const dir of dirs) {
+        for (const ext of exts) {
+          const cand = joinNormal(dir, cleaned + ext)
+          if (files.has(cand)) {
+            void openFile(cand)
+            return
+          }
+        }
+      }
+      notify(`Could not find "${cleaned}" in this project.`)
     }
   }
 
@@ -844,7 +865,12 @@ export function Workspace({ initial, onLeave }: Props) {
 
   useEffect(() => {
     if (getPrefs().editorMode === 'visual') {
-      manager.setVisual(true, images, () => preambleCtxRef.current.macros)
+      manager.setVisual(
+        true,
+        images,
+        () => preambleCtxRef.current.macros,
+        (target) => actions.current.openInclude(target)
+      )
     }
     void refreshPreamble()
     void refreshProjectOutline()
@@ -898,27 +924,72 @@ export function Workspace({ initial, onLeave }: Props) {
 
   useEffect(() => {
     actions.current.outlineChanged()
-    // Detect the language of a newly opened LaTeX document once, falling back to project preamble language.
+    // Detect the language of a newly opened LaTeX document once, falling back to project preamble
+    // language and (for sparse cover/root files) prose from the first \input-ted chapter files.
     if (active && LATEX_EXT.test(active)) {
+      if (prefs.spellLanguage !== 'auto') {
+        setActiveSpellLang(prefs.spellLanguage)
+        return
+      }
       if (spellLangs.current.has(active)) {
         setActiveSpellLang(spellLangs.current.get(active))
-      } else if (getPrefs().spellLanguage === 'auto') {
-        const content = manager.content(active) ?? ''
-        const sample = proseSample(content)
-        const declared = documentLanguage(content) ?? preambleCtxRef.current.language
-        ;(declared ? Promise.resolve(declared) : api.spellDetect(sample).catch(() => null)).then((lang) => {
-          const picked = declared ?? (sample.split(' ').length >= 5 ? lang : null)
-          spellLangs.current.set(active, picked)
+      } else {
+        let cancelled = false
+        ;(async () => {
+          const content = manager.content(active) ?? ''
+          const declared = documentLanguage(content) ?? preambleCtxRef.current.language
+          if (declared) {
+            if (cancelled) return
+            spellLangs.current.set(active, declared)
+            if (activeRef.current === active) {
+              setActiveSpellLang(declared)
+              manager.refreshSpelling()
+            }
+            return
+          }
+          let sample = proseSample(content)
+          // Cover-page / root files with sparse prose (< 40 words) often have German author/company
+          // names while the actual thesis chapters live in \input{...}; sample those chapters too.
+          if (sample.split(/\s+/).filter(Boolean).length < 40) {
+            const includes = findStructureEvents(content).filter((e) => e.kind === 'include')
+            const files = new Set(filesRef.current)
+            const parts = sample ? [sample] : []
+            let totalWords = sample.split(/\s+/).filter(Boolean).length
+            for (const inc of includes.slice(0, 4)) {
+              const cleaned = inc.target.replace(/^["']|["']$/g, '')
+              const baseDir = inc.cmd === 'subfile' ? parentDir(active) : mainDirRef.current
+              const candidates = /\.[A-Za-z0-9]+$/.test(cleaned) ? [cleaned] : [`${cleaned}.tex`, cleaned]
+              const found = candidates.map((c) => joinNormal(baseDir, c)).find((c) => files.has(c))
+              if (!found) continue
+              const incText = await api.readFile(found).catch(() => null)
+              if (!incText) continue
+              const incSample = proseSample(incText, 200)
+              if (incSample) {
+                parts.push(incSample)
+                totalWords += incSample.split(/\s+/).filter(Boolean).length
+                if (totalWords >= 120) break
+              }
+            }
+            sample = parts.join(' ').trim()
+          }
+          if (cancelled) return
+          const wordCount = sample.split(/\s+/).filter(Boolean).length
+          const lang = wordCount >= 5 ? await api.spellDetect(sample).catch(() => null) : null
+          if (cancelled) return
+          spellLangs.current.set(active, lang)
           if (activeRef.current === active) {
-            setActiveSpellLang(picked)
+            setActiveSpellLang(lang)
             manager.refreshSpelling()
           }
-        })
+        })()
+        return () => {
+          cancelled = true
+        }
       }
     } else {
       setActiveSpellLang(null)
     }
-  }, [active, manager])
+  }, [active, manager, prefs.spellLanguage])
 
   useEffect(() => {
     save(`tabs:${info.root}`, tabs)
@@ -985,6 +1056,26 @@ export function Workspace({ initial, onLeave }: Props) {
       showError(err)
     }
   }, [notify, showError])
+
+  const savePdfNow = useCallback(async () => {
+    try {
+      const { path: saved } = await api.savePdfNow()
+      notify(`Saved ${saved}`)
+      void refresh()
+      setGitRefresh((n) => n + 1)
+    } catch (err) {
+      showError(err)
+    }
+  }, [notify, refresh, showError])
+
+  const handleSetSpellLanguage = useCallback(
+    (lang: string) => {
+      setPrefs({ spellLanguage: lang })
+      if (lang === 'auto') spellLangs.current.clear()
+      manager.refreshSpelling()
+    },
+    [manager]
+  )
 
   useEffect(
     () =>
@@ -1188,7 +1279,12 @@ export function Workspace({ initial, onLeave }: Props) {
         </div>
         <div className="titlebar-right">
           <span className="titlebar-meta">
-            {result?.mainFile ?? info.settings.mainFile} · {{ pdflatex: 'pdfLaTeX', xelatex: 'XeLaTeX', lualatex: 'LuaLaTeX' }[result?.compiler ?? info.settings.compiler]}
+            {result?.mainFile ?? info.settings.mainFile} ·{' '}
+            {info.settings.compiler === 'auto'
+              ? result?.compiler
+                ? `Auto · ${{ pdflatex: 'pdfLaTeX', xelatex: 'XeLaTeX', lualatex: 'LuaLaTeX' }[result.compiler]}`
+                : 'Auto'
+              : { pdflatex: 'pdfLaTeX', xelatex: 'XeLaTeX', lualatex: 'LuaLaTeX' }[result?.compiler ?? info.settings.compiler]}
           </span>
         </div>
       </header>
@@ -1323,15 +1419,12 @@ export function Workspace({ initial, onLeave }: Props) {
           zoomRequest={zoomRequest}
           syncRequest={syncRequest}
           pdfSearchSeq={pdfSearchSeq}
-          compiler={info.settings.compiler}
           draftMode={Boolean(info.settings.draftMode)}
-          compileTargetMode={info.settings.compileTargetMode ?? 'auto'}
           onCompile={() => void compile()}
           onStop={() => void api.stopCompile()}
           onClearCache={() => void clearCache()}
-          onSetCompiler={(c: Compiler) => void saveProjectSettings({ ...info.settings, compiler: c })}
-          onToggleDraft={(draftMode: boolean) => void saveProjectSettings({ ...info.settings, draftMode })}
-          onSetTargetMode={(compileTargetMode: CompileTargetMode) => void saveProjectSettings({ ...info.settings, compileTargetMode })}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onSavePdfNow={() => void savePdfNow()}
           onToggleLogs={() => setShowLogs((v) => !v)}
           onJump={jumpTo}
           onOpenExternal={() => void api.openPdfExternally().catch(showError)}
@@ -1353,6 +1446,7 @@ export function Workspace({ initial, onLeave }: Props) {
         onOpenWordCount={() => void saveAll().then(() => setWordCountOpen(true))}
         onOpenSettings={() => setSettingsOpen(true)}
         onToggleLogs={() => setShowLogs((v) => !v)}
+        onSetSpellLanguage={handleSetSpellLanguage}
       />
 
       {prompt && <PromptDialog req={prompt} onClose={() => setPrompt(null)} />}

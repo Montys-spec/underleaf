@@ -12,18 +12,21 @@ import {
   FootnoteMarker,
   ImageWidget,
   type ImageSource,
+  IncludeWidget,
   MathWidget,
   PageBreakWidget,
   PreambleWidget,
+  RuleWidget,
   TableWidget,
   TextWidget,
+  TitlepageDividerWidget,
   TitleWidget
 } from './widgets'
 
 /**
  * The visual editor: renders LaTeX structure in place (headings, formatting, math,
- * lists, figures, tables) while the document stays plain LaTeX. Whatever the cursor
- * is in shows its source again, so it can be edited directly.
+ * lists, figures, tables, rules, includes, centering) while the document stays plain LaTeX.
+ * Whatever the cursor is in shows its source again, so it can be edited directly.
  */
 
 const togglePreamble = StateEffect.define<boolean>()
@@ -42,6 +45,11 @@ interface VisualState {
 const hidden = Decoration.replace({})
 const ENV_PLAIN = new Set(['document', 'center', 'flushleft', 'flushright', 'minipage', 'multicols', 'small', 'footnotesize', 'adjustbox', 'landscape'])
 const ENV_HEADINGS = new Set(['abstract'])
+
+function isDecorativeComment(commentText: string): boolean {
+  const body = commentText.replace(/^%+/, '').trim()
+  return body.length >= 3 && /^[-=*#~_\s]+$/.test(body)
+}
 
 function bulletFor(node: Extract<VNode, { kind: 'item' }>, macros: Record<string, string>, macrosKey: string): { html: string; custom: boolean } {
   if (node.label !== undefined) return { html: renderInline(node.label, macros, macrosKey) || '•', custom: true }
@@ -105,7 +113,8 @@ function build(
   macros: Record<string, string>,
   macrosKey: string,
   preambleOpen: boolean,
-  images: ImageSource
+  images: ImageSource,
+  onOpenInclude?: (target: string) => void
 ): Pick<VisualState, 'decorations' | 'atomic'> {
   const doc = state.doc
   const text = (from: number, to: number) => doc.sliceString(from, to)
@@ -156,7 +165,17 @@ function build(
     }
   }
 
-  // Lines holding only spacing commands (\vspace{10pt}, \par) shrink to a small gap.
+  // Track pure decorative comment lines (`% ========`) so adjacent header comments render cleanly.
+  const decorativeCommentLines = new Set<number>()
+  for (const node of parse.nodes) {
+    if (node.from < skipUntil || node.kind !== 'comment') continue
+    const line = doc.lineAt(node.from)
+    if (text(line.from, node.from).trim() === '' && isDecorativeComment(node.text)) {
+      decorativeCommentLines.add(line.number)
+    }
+  }
+
+  // Lines holding only spacing commands (\vspace{10pt}, \par, \centering) shrink to a small gap.
   const quiet = new Map<number, VNode[]>()
   for (const node of parse.nodes) {
     if (node.from < skipUntil || (node.kind !== 'layout' && node.kind !== 'comment')) continue
@@ -176,8 +195,10 @@ function build(
     lineClass(line.from, 'cm-v-gap')
   }
 
-  // Environments that are not lists or floats get a label and a left rule on their lines.
-  const envStack: { name: string; line: number }[] = []
+  // Track open environments for body styling, titlepage framing, and centering (\begin{center} / \centering).
+  const envStack: { name: string; line: number; centered: boolean }[] = []
+  const allEnvStack: { name: string; line: number; centeredFrom?: number }[] = []
+  const centeredLines = new Set<number>()
   const nodes = parse.nodes
 
   for (let idx = 0; idx < nodes.length; idx++) {
@@ -235,6 +256,12 @@ function build(
       case 'symbol':
         if (!isTouched) replace(node.from, node.to, Decoration.replace({ widget: new TextWidget(node.text) }))
         break
+      case 'rule':
+        if (!isTouched) block(node.from, node.to, new RuleWidget(node.width, node.from))
+        break
+      case 'include':
+        if (!isTouched) block(node.from, node.to, new IncludeWidget(node.command, node.target, onOpenInclude, node.from))
+        break
       case 'math': {
         if (!isTouched) {
           const widget = new MathWidget(node.tex, node.display, macros, macrosKey, node.from)
@@ -256,7 +283,7 @@ function build(
         break
       case 'table':
         if (!isTouched) {
-          block(node.from, node.to, new TableWidget(node.rows, macros, macrosKey, node.from))
+          block(node.from, node.to, new TableWidget(node.rows, node.colAligns, Boolean(node.hasRules), macros, macrosKey, node.from))
           skipUntil = Math.max(skipUntil, node.to)
         }
         break
@@ -273,7 +300,7 @@ function build(
           if (inner.kind === 'caption' && !caption) caption = inner
           else if (inner.kind === 'label' && !label) label = inner
           else if (inner.kind === 'graphic') graphics.push({ path: inner.path, options: inner.options })
-          else if (inner.kind === 'table') tables.push(inner.rows)
+          else if (inner.kind === 'table') tables.push({ rows: inner.rows, colAligns: inner.colAligns, hasRules: inner.hasRules })
         }
         const content: FloatContent = {
           kind: node.name.startsWith('table') ? 'table' : 'figure',
@@ -296,12 +323,31 @@ function build(
       case 'end': {
         const line = doc.lineAt(node.from)
         const onLine = touched(line.from, line.to)
-        if (node.kind === 'begin' && !node.list && !ENV_PLAIN.has(node.name)) envStack.push({ name: node.name, line: line.number })
-        if (node.kind === 'end' && !node.list && envStack.length && envStack[envStack.length - 1].name === node.name) {
-          const open = envStack.pop()!
-          // Mark the environment's body with a rule so it reads as one block.
-          for (let l = open.line + 1; l < line.number; l++) {
-            ranges.push(Decoration.line({ class: `cm-v-env-body ${ENV_HEADINGS.has(node.name) ? 'cm-v-env-abstract' : ''}` }).range(doc.line(l).from))
+        const isTitlepage = node.name === 'titlepage'
+        if (node.kind === 'begin') {
+          allEnvStack.push({ name: node.name, line: line.number, centeredFrom: node.name === 'center' ? line.number + 1 : undefined })
+          if (!node.list && !ENV_PLAIN.has(node.name) && !isTitlepage) {
+            envStack.push({ name: node.name, line: line.number, centered: false })
+          }
+        }
+        if (node.kind === 'end') {
+          if (allEnvStack.length && allEnvStack[allEnvStack.length - 1].name === node.name) {
+            const openAll = allEnvStack.pop()!
+            if (openAll.centeredFrom !== undefined) {
+              for (let l = openAll.centeredFrom; l < line.number; l++) centeredLines.add(l)
+            }
+            if (isTitlepage) {
+              for (let l = openAll.line + 1; l < line.number; l++) {
+                ranges.push(Decoration.line({ class: 'cm-v-titlepage-line' }).range(doc.line(l).from))
+              }
+            }
+          }
+          if (!node.list && !isTitlepage && envStack.length && envStack[envStack.length - 1].name === node.name) {
+            const open = envStack.pop()!
+            // Mark the environment's body with a rule so it reads as one block.
+            for (let l = open.line + 1; l < line.number; l++) {
+              ranges.push(Decoration.line({ class: `cm-v-env-body ${ENV_HEADINGS.has(node.name) ? 'cm-v-env-abstract' : ''}` }).range(doc.line(l).from))
+            }
           }
         }
         if (onLine) {
@@ -309,12 +355,16 @@ function build(
           break
         }
         const alone = wholeLines(node.from, node.to)
-        if (node.kind === 'begin' && !node.list && !ENV_PLAIN.has(node.name)) {
+        if (isTitlepage) {
+          const widget = new TitlepageDividerWidget(node.kind === 'begin' ? 'start' : 'end', node.from)
+          if (alone) replace(line.from, line.to, Decoration.replace({ widget, block: true }))
+          else replace(node.from, node.to, Decoration.replace({ widget }))
+        } else if (node.kind === 'begin' && !node.list && !ENV_PLAIN.has(node.name)) {
           const widget = new EnvWidget(node.name, node.title, macros, macrosKey, node.from)
           if (alone) replace(line.from, line.to, Decoration.replace({ widget, block: true }))
           else replace(node.from, node.to, Decoration.replace({ widget }))
         } else if (alone) {
-          // List and end markers have nothing to show; the whole line folds away.
+          // List, center, and end markers have nothing to show; the whole line folds away.
           replace(line.from, line.to, Decoration.replace({ block: true }))
         } else {
           replace(node.from, node.to)
@@ -323,8 +373,15 @@ function build(
       }
       case 'styled': {
         const cls = node.styles.map((st) => `cm-v-${st}`).join(' ')
-        if (node.contentTo > node.contentFrom && (cls || node.size)) {
-          ranges.push(Decoration.mark({ class: cls, attributes: node.size ? { style: `font-size: ${node.size.toFixed(2)}em` } : undefined }).range(node.contentFrom, node.contentTo))
+        // Gently cap extreme font-size declarations (\Huge, \LARGE) so cover pages stay balanced.
+        const clampedSize = node.size ? Math.min(node.size, 1.85) : undefined
+        if (node.contentTo > node.contentFrom && (cls || clampedSize)) {
+          ranges.push(
+            Decoration.mark({
+              class: cls,
+              attributes: clampedSize ? { style: `font-size: ${clampedSize.toFixed(2)}em` } : undefined
+            }).range(node.contentFrom, node.contentTo)
+          )
         }
         if (!isTouched) {
           replace(node.from, node.contentFrom)
@@ -339,13 +396,27 @@ function build(
           break
         }
         const wholeLine = text(line.from, node.from).trim() === ''
-        if (wholeLine) lineClass(node.from, 'cm-v-comment-line')
-        replace(node.from, node.to, Decoration.replace({ widget: new CommentWidget(node.text, wholeLine, node.from) }))
+        if (wholeLine && decorativeCommentLines.has(line.number)) {
+          // Collapse decorative `% ========` divider lines quietly instead of stacking dashed bars.
+          replace(line.from, line.to, Decoration.replace({ block: true }))
+          break
+        }
+        const isBanner = wholeLine && (decorativeCommentLines.has(line.number - 1) || decorativeCommentLines.has(line.number + 1))
+        if (wholeLine) lineClass(node.from, isBanner ? 'cm-v-comment-line cm-v-comment-banner' : 'cm-v-comment-line')
+        replace(node.from, node.to, Decoration.replace({ widget: new CommentWidget(node.text, wholeLine, isBanner, node.from) }))
         break
       }
       case 'layout': {
-        if (node.effect === 'right') lineClass(node.from, 'cm-v-right')
         const line = doc.lineAt(node.from)
+        if (node.effect === 'right') lineClass(node.from, 'cm-v-right')
+        if (node.effect === 'center') {
+          if (allEnvStack.length > 0) {
+            const top = allEnvStack[allEnvStack.length - 1]
+            if (top.centeredFrom === undefined) top.centeredFrom = line.number
+          } else {
+            centeredLines.add(line.number)
+          }
+        }
         if (gapLines.has(line.number)) replace(node.from, node.to)
         else if (!isTouched) replace(node.from, node.to, node.effect === 'pagebreak' ? Decoration.replace({ widget: new PageBreakWidget(node.from) }) : hidden)
         break
@@ -356,11 +427,18 @@ function build(
     }
   }
 
+  for (const ln of centeredLines) {
+    if (ln >= 1 && ln <= doc.lines) {
+      ranges.push(Decoration.line({ class: 'cm-v-center' }).range(doc.line(ln).from))
+    }
+  }
+
   return { decorations: Decoration.set(ranges, true), atomic: RangeSet.of(atomic, true) }
 }
 
 let imageSource: ImageSource = { load: async () => null }
 let projectMacrosGetter: () => Record<string, string> = () => ({})
+let openIncludeHandler: ((target: string) => void) | undefined
 
 function mergeMacros(parse: VisualDoc): { macros: Record<string, string>; macrosKey: string } {
   const proj = projectMacrosGetter()
@@ -373,7 +451,7 @@ const visualField = StateField.define<VisualState>({
     const parse = parseVisual(state.doc.toString())
     const { macros, macrosKey } = mergeMacros(parse)
     const touchedSig = touchedSignature(state, parse, false)
-    return { parse, macros, macrosKey, preambleOpen: false, touchedSig, ...build(state, parse, macros, macrosKey, false, imageSource) }
+    return { parse, macros, macrosKey, preambleOpen: false, touchedSig, ...build(state, parse, macros, macrosKey, false, imageSource, openIncludeHandler) }
   },
   update(value, tr) {
     let { parse, macros, macrosKey, preambleOpen } = value
@@ -399,15 +477,20 @@ const visualField = StateField.define<VisualState>({
       macrosKey,
       preambleOpen,
       touchedSig: nextSig,
-      ...build(tr.state, parse, macros, macrosKey, preambleOpen, imageSource)
+      ...build(tr.state, parse, macros, macrosKey, preambleOpen, imageSource, openIncludeHandler)
     }
   },
   provide: (f) => [EditorView.decorations.from(f, (v) => v.decorations), EditorView.atomicRanges.of((view) => view.state.field(f).atomic)]
 })
 
-/** The visual editor extension. `images` loads pictures for \includegraphics; `getProjectMacros` supplies thesis preamble macros. */
-export function visualEditor(images: ImageSource, getProjectMacros?: () => Record<string, string>): Extension {
+/** The visual editor extension. `images` loads pictures; `getProjectMacros` supplies thesis preamble macros; `onOpenInclude` opens `\input`/`\include` targets. */
+export function visualEditor(
+  images: ImageSource,
+  getProjectMacros?: () => Record<string, string>,
+  onOpenInclude?: (target: string) => void
+): Extension {
   imageSource = images
   if (getProjectMacros) projectMacrosGetter = getProjectMacros
+  openIncludeHandler = onOpenInclude
   return [visualField, EditorView.editorAttributes.of({ class: 'cm-visual' })]
 }

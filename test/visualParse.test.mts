@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseVisual, type VNode } from '../src/shared/visualParse.ts'
+import { parseColumnSpec, parseVisual, type VNode } from '../src/shared/visualParse.ts'
 
 const kinds = (nodes: VNode[]) => nodes.map((n) => n.kind)
 const slice = (text: string, n: { from: number; to: number }) => text.slice(n.from, n.to)
@@ -119,4 +119,48 @@ test('references, citations, links and typographic symbols', () => {
 test('verbatim content is skipped', () => {
   const doc = parseVisual('\\begin{verbatim}\n\\textbf{x} $y$\n\\end{verbatim}\nafter $z$')
   assert.deepEqual(kinds(doc.nodes), ['math'])
+})
+
+test('LaTeX accent escapes render as Unicode symbol nodes', () => {
+  const text = 'Spezialit\\"aten, \\"{o}konomisch, caf\\\'e, fran\\c{c}ais, {\\"u}ber, gro\\"s'
+  const symbols = parseVisual(text).nodes.filter((n) => n.kind === 'symbol') as Extract<VNode, { kind: 'symbol' }>[]
+  assert.deepEqual(
+    symbols.map((s) => s.text),
+    ['ä', 'ö', 'é', 'ç', 'ü', 'ß']
+  )
+})
+
+test('tabular column alignments, borderless vs ruled detection, \\rule, \\input and \\centering', () => {
+  assert.deepEqual(parseColumnSpec('@{ }l c *{2}{r} p{4cm}'), ['left', 'center', 'right', 'right', 'left'])
+
+  const doc = parseVisual(
+    [
+      '\\begin{titlepage}',
+      '\\centering',
+      '\\rule{0.8\\linewidth}{0.5pt}',
+      '\\begin{tabular}{rl}',
+      'Student: & Alexander \\\\',
+      'ID: & 12345 \\\\',
+      '\\end{tabular}',
+      '\\end{titlepage}',
+      '\\input{sections/01_intro}',
+      '\\include{chapters/methods}'
+    ].join('\n')
+  )
+
+  const centering = doc.nodes.find((n) => n.kind === 'layout' && n.effect === 'center')
+  assert.ok(centering)
+  const rule = doc.nodes.find((n) => n.kind === 'rule') as Extract<VNode, { kind: 'rule' }>
+  assert.equal(rule.width, '0.8\\linewidth')
+  const table = doc.nodes.find((n) => n.kind === 'table') as Extract<VNode, { kind: 'table' }>
+  assert.deepEqual(table.colAligns, ['right', 'left'])
+  assert.equal(table.hasRules, false)
+  const includes = doc.nodes.filter((n) => n.kind === 'include') as Extract<VNode, { kind: 'include' }>[]
+  assert.deepEqual(
+    includes.map((i) => [i.command, i.target]),
+    [
+      ['input', 'sections/01_intro'],
+      ['include', 'chapters/methods']
+    ]
+  )
 })

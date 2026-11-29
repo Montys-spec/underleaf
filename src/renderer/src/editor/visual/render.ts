@@ -1,5 +1,6 @@
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
+import { matchBracedLatexAccent, matchLatexAccent, matchLatexSpecialLetter } from '@shared/latexAccents'
 import { groupEnd } from '@shared/visualParse'
 
 const mathCache = new Map<string, string>()
@@ -109,7 +110,29 @@ export function renderInline(tex: string, macros: Record<string, string>, macros
         continue
       }
     }
+    if (c === '{') {
+      const braced = matchBracedLatexAccent(tex, i)
+      if (braced) {
+        out += escapeHtml(braced.text)
+        i = braced.end
+        continue
+      }
+      i++
+      continue
+    }
     if (c === '\\') {
+      const acc = matchLatexAccent(tex, i)
+      if (acc) {
+        out += escapeHtml(acc.text)
+        i = acc.end
+        continue
+      }
+      const sp = matchLatexSpecialLetter(tex, i)
+      if (sp) {
+        out += escapeHtml(sp.text)
+        i = sp.end
+        continue
+      }
       const next = tex[i + 1]
       if (next === '\\') {
         out += '<br>'

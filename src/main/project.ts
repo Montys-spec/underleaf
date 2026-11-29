@@ -14,7 +14,7 @@ const AUX_EXT = /\.(aux|log|fls|fdb_latexmk|synctex\.gz|synctex|out|toc|lof|lot|
 
 const DEFAULT_SETTINGS: ProjectSettings = {
   mainFile: 'main.tex',
-  compiler: 'pdflatex',
+  compiler: 'auto',
   compileTargetMode: 'auto',
   shellEscape: false,
   draftMode: false

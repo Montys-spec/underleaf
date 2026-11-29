@@ -100,6 +100,7 @@ export function ConfirmDialog({ req, onClose }: { req: ConfirmRequest; onClose: 
 }
 
 const COMPILERS: { value: Compiler; label: string }[] = [
+  { value: 'auto', label: 'Auto (recommended)' },
   { value: 'pdflatex', label: 'pdfLaTeX' },
   { value: 'xelatex', label: 'XeLaTeX' },
   { value: 'lualatex', label: 'LuaLaTeX' }
@@ -155,31 +156,43 @@ export function SettingsDialog({
               ))}
             </select>
           </label>
-          <p className="hint">Use XeLaTeX or LuaLaTeX for system fonts (fontspec) and native Unicode input.</p>
-          <label className="field">
-            <span>Compile target</span>
-            <select
-              value={draft.compileTargetMode ?? 'auto'}
-              onChange={(e) => setDraft({ ...draft, compileTargetMode: e.target.value as CompileTargetMode })}
-            >
-              <option value="auto">Auto (standalone open file, subfiles → root, else main)</option>
-              <option value="main">Always compile main document</option>
-            </select>
-          </label>
-          <label className="check-field">
-            <input type="checkbox" checked={Boolean(draft.draftMode)} onChange={(e) => setDraft({ ...draft, draftMode: e.target.checked })} />
-            <span>
-              Draft mode (fast single pass)
-              <small>Skips bibliography and extra cross-reference passes for fast editing on long theses.</small>
-            </span>
-          </label>
-          <label className="check-field">
-            <input type="checkbox" checked={Boolean(draft.shellEscape)} onChange={(e) => setDraft({ ...draft, shellEscape: e.target.checked })} />
-            <span>
-              Enable <code>-shell-escape</code>
-              <small>Required for packages like minted or svg. Only enable on trusted projects.</small>
-            </span>
-          </label>
+          <p className="hint">Auto detects XeLaTeX when fontspec, unicode-math or polyglossia is loaded, and respects % !TEX program comments.</p>
+          <details className="settings-advanced">
+            <summary>Advanced build options</summary>
+            <div className="settings-advanced-body">
+              <label className="field">
+                <span>Compile target</span>
+                <select
+                  value={draft.compileTargetMode ?? 'auto'}
+                  onChange={(e) => setDraft({ ...draft, compileTargetMode: e.target.value as CompileTargetMode })}
+                >
+                  <option value="auto">Auto (standalone open file, subfiles → root, else main)</option>
+                  <option value="main">Always compile main document</option>
+                </select>
+              </label>
+              <label className="check-field">
+                <input type="checkbox" checked={Boolean(draft.draftMode)} onChange={(e) => setDraft({ ...draft, draftMode: e.target.checked })} />
+                <span>
+                  Draft mode (fast single pass)
+                  <small>Skips bibliography and extra cross-reference passes for fast editing on long theses.</small>
+                </span>
+              </label>
+              <label className="check-field">
+                <input type="checkbox" checked={prefs.savePdf} onChange={(e) => setPrefsDraft({ ...prefs, savePdf: e.target.checked })} />
+                <span>
+                  Auto-save PDF next to .tex on every clean build
+                  <small>You can also click “Save PDF” in the toolbar anytime to save on demand.</small>
+                </span>
+              </label>
+              <label className="check-field">
+                <input type="checkbox" checked={Boolean(draft.shellEscape)} onChange={(e) => setDraft({ ...draft, shellEscape: e.target.checked })} />
+                <span>
+                  Enable <code>-shell-escape</code>
+                  <small>Required for packages like minted or svg. Only enable on trusted projects.</small>
+                </span>
+              </label>
+            </div>
+          </details>
         </section>
         <section>
           <h3>Editor</h3>

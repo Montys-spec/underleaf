@@ -36,6 +36,7 @@ const api: UnderleafApi = {
   getPdfUrl: () => ipcRenderer.invoke('compile:getPdfUrl'),
   openPdfExternally: () => ipcRenderer.invoke('compile:openPdf'),
   exportPdf: () => ipcRenderer.invoke('compile:exportPdf'),
+  savePdfNow: () => ipcRenderer.invoke('compile:savePdfNow'),
   syncForward: (file, line, column) => ipcRenderer.invoke('synctex:forward', file, line, column),
   syncInverse: (page, x, y) => ipcRenderer.invoke('synctex:inverse', page, x, y),
   onCompileStage: (cb) => subscribe<CompileStageEvent>('compile:stage', cb),

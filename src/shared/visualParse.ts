@@ -1,3 +1,5 @@
+import { matchBracedLatexAccent, matchLatexAccent } from './latexAccents.ts'
+
 /**
  * Finds the LaTeX structures the visual editor renders (headings, formatting,
  * math, lists, figures, tables, references) with their exact source ranges.
@@ -24,11 +26,13 @@ export type VNode =
   | { kind: 'item'; from: number; to: number; list: ListKind; index: number; depth: number; level: number; label?: string }
   | { kind: 'begin' | 'end'; name: string; from: number; to: number; title?: string; list?: boolean }
   | { kind: 'float'; name: string; from: number; to: number; bodyFrom: number; bodyTo: number }
-  | { kind: 'table'; from: number; to: number; rows: TableRow[] }
+  | { kind: 'table'; from: number; to: number; rows: TableRow[]; colAligns?: ('left' | 'center' | 'right')[]; hasRules?: boolean }
+  | { kind: 'rule'; from: number; to: number; width?: string }
+  | { kind: 'include'; command: 'input' | 'include' | 'subfile'; target: string; from: number; to: number }
   | { kind: 'maketitle'; from: number; to: number }
   | { kind: 'comment'; from: number; to: number; text: string }
-  /** Spacing and line-breaking commands: \vspace, \par, \\, \hfill. They have no text of their own. */
-  | { kind: 'layout'; from: number; to: number; effect?: 'right' | 'pagebreak' }
+  /** Spacing and line-breaking commands: \vspace, \par, \\, \hfill, \centering. They have no text of their own. */
+  | { kind: 'layout'; from: number; to: number; effect?: 'right' | 'pagebreak' | 'center' }
   /** A brace group opened by declarations: {\bfseries\large Name}. */
   | { kind: 'styled'; from: number; to: number; contentFrom: number; contentTo: number; styles: FormatStyle[]; size?: number }
 
@@ -340,6 +344,58 @@ function parseTable(body: string): TableRow[] {
   return rows
 }
 
+/** Parses a LaTeX tabular column specification (e.g. `l c r`, `@{ }l p{4cm}*{2}{r}`) into per-column alignments. */
+export function parseColumnSpec(spec: string): ('left' | 'center' | 'right')[] {
+  const out: ('left' | 'center' | 'right')[] = []
+  let i = 0
+  const n = spec.length
+  while (i < n) {
+    const c = spec[i]
+    if (/\s|\|/.test(c)) {
+      i++
+      continue
+    }
+    // Skip @{...}, !{...}, >{...}, <{...}
+    if (c === '@' || c === '!' || c === '>' || c === '<') {
+      const e = spec[i + 1] === '{' ? groupEnd(spec, i + 1) : -1
+      i = e !== -1 ? e : i + 1
+      continue
+    }
+    // Handle *{N}{subspec}
+    if (c === '*') {
+      const a = readArgs(spec, i + 1, 2, 0)
+      if (a) {
+        const count = Math.min(20, Math.max(0, Number(spec.slice(a.args[0].from, a.args[0].to)) || 0))
+        const sub = parseColumnSpec(spec.slice(a.args[1].from, a.args[1].to))
+        for (let k = 0; k < count; k++) out.push(...sub)
+        i = a.end
+        continue
+      }
+    }
+    if (c === 'l' || c === 'L' || c === 'X') {
+      out.push('left')
+      i++
+    } else if (c === 'c' || c === 'C') {
+      out.push('center')
+      i++
+    } else if (c === 'r' || c === 'R' || c === 'S') {
+      out.push('right')
+      i++
+      if (spec[i] === '[') {
+        const e = groupEnd(spec, i, '[', ']')
+        if (e !== -1) i = e
+      }
+    } else if (c === 'p' || c === 'm' || c === 'b') {
+      out.push('left')
+      const e = spec[i + 1] === '{' ? groupEnd(spec, i + 1) : -1
+      i = e !== -1 ? e : i + 1
+    } else {
+      i++
+    }
+  }
+  return out
+}
+
 function toCell(raw: string): TableCell {
   const tex = raw.trim()
   const mc = /^\\multicolumn\s*\{(\d+)\}\s*\{([^}]*)\}\s*\{([\s\S]*)\}$/.exec(tex)
@@ -420,6 +476,12 @@ export function parseVisual(text: string): VisualDoc {
     }
 
     if (c === '{') {
+      const bracedAcc = matchBracedLatexAccent(text, i)
+      if (bracedAcc) {
+        nodes.push({ kind: 'symbol', from: i, to: bracedAcc.end, text: bracedAcc.text })
+        i = bracedAcc.end
+        continue
+      }
       const styled = readDeclarations(text, i, baseSize)
       if (styled) nodes.push(styled)
       i = styled ? styled.contentFrom : i + 1
@@ -463,6 +525,12 @@ export function parseVisual(text: string): VisualDoc {
         if (opt) to += opt[0].length
         nodes.push({ kind: 'layout', from: i, to })
         i = to
+        continue
+      }
+      const acc = matchLatexAccent(text, i)
+      if (acc) {
+        nodes.push({ kind: 'symbol', from: i, to: acc.end, text: acc.text })
+        i = acc.end
         continue
       }
       const name = /^[A-Za-z@]+\*?/.exec(text.slice(i + 1, i + 40))?.[0]
@@ -546,6 +614,30 @@ export function parseVisual(text: string): VisualDoc {
         nodes.push({ kind: 'maketitle', from: i, to: after })
         i = after
         continue
+      } else if (base === 'rule') {
+        const a = readArgs(text, after, 2, 1)
+        if (a) {
+          nodes.push({ kind: 'rule', from: i, to: a.end, width: text.slice(a.args[0].from, a.args[0].to).trim() })
+          i = a.end
+          continue
+        }
+      } else if (base === 'hrule') {
+        nodes.push({ kind: 'rule', from: i, to: after })
+        i = after
+        continue
+      } else if (base === 'input' || base === 'include' || base === 'subfile') {
+        const a = readArgs(text, after, 1, 0)
+        if (a) {
+          nodes.push({
+            kind: 'include',
+            command: base,
+            target: text.slice(a.args[0].from, a.args[0].to).trim(),
+            from: i,
+            to: a.end
+          })
+          i = a.end
+          continue
+        }
       } else if (base === 'title' || base === 'author' || base === 'date') {
         // Title data may also be set after \begin{document}.
         const a = readArgs(text, after, 1, 1)
@@ -597,9 +689,14 @@ export function parseVisual(text: string): VisualDoc {
               // \begin{tabular}{lcr}, \begin{tabular*}{width}{spec}, \begin{tabularx}{width}{spec}
               const specArgs = readArgs(text, a.end, env === 'tabular' || env === 'longtable' ? 1 : 2, 1)
               const bodyFrom = specArgs ? specArgs.end : a.end
+              const specArg = specArgs ? specArgs.args[specArgs.args.length - 1] : undefined
+              const rawSpec = specArg ? text.slice(specArg.from, specArg.to) : ''
+              const colAligns = rawSpec ? parseColumnSpec(rawSpec) : undefined
               const end = findEnd(text, env, bodyFrom)
               if (end) {
-                nodes.push({ kind: 'table', from: i, to: end.to, rows: parseTable(text.slice(bodyFrom, end.from)) })
+                const rows = parseTable(text.slice(bodyFrom, end.from))
+                const hasRules = rows.some((r) => r.ruleAbove) || rawSpec.includes('|')
+                nodes.push({ kind: 'table', from: i, to: end.to, rows, colAligns, hasRules })
                 i = end.to
                 continue
               }
@@ -653,7 +750,13 @@ export function parseVisual(text: string): VisualDoc {
         if (!LAYOUT[base] || a) {
           // \hfill before any text on its line pushes the line to the right margin.
           const lineStart = text.lastIndexOf('\n', i - 1) + 1
-          const effect = PAGE_BREAKS.has(base) ? 'pagebreak' : base === 'hfill' && text.slice(lineStart, i).trim() === '' ? 'right' : undefined
+          const effect = PAGE_BREAKS.has(base)
+            ? 'pagebreak'
+            : base === 'centering'
+              ? 'center'
+              : base === 'hfill' && text.slice(lineStart, i).trim() === ''
+                ? 'right'
+                : undefined
           nodes.push({ kind: 'layout', from: i, to, effect })
           i = to
           continue

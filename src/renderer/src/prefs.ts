@@ -28,7 +28,7 @@ const DEFAULTS: Prefs = {
   spellLanguage: 'auto',
   styleHints: false,
   editorMode: 'code',
-  savePdf: true,
+  savePdf: false,
   pdfDarkMode: false
 }
 

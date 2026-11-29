@@ -63,6 +63,7 @@ export const FitPageIcon = icon(<><rect x="5" y="3" width="14" height="18" rx="1
 export const PlusIcon = icon(<path d="M12 5v14M5 12h14" />)
 export const MinusIcon = icon(<path d="M5 12h14" />)
 export const DiscardIcon = icon(<><path d="M3 7v6h6" /><path d="M21 17a9 9 0 0 0-15-6.7L3 13" /></>)
+export const DownloadIcon = icon(<><path d="M12 4v11M7 11l5 5 5-5" /><path d="M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2" /></>)
 
 export function fileIconFor(name: string): (p: IconProps) => ReactElement {
   if (/\.(tex|sty|cls|ltx)$/i.test(name)) return TexIcon
