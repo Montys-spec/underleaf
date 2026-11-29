@@ -1,9 +1,39 @@
 export type Compiler = 'pdflatex' | 'xelatex' | 'lualatex'
 
+export type CompileTargetMode = 'auto' | 'main'
+
 export interface ProjectSettings {
   /** Path of the root document, relative to the project root. */
   mainFile: string
   compiler: Compiler
+  /** 'auto' compiles standalone open files; 'main' always compiles mainFile. */
+  compileTargetMode?: CompileTargetMode
+  /** Pass -shell-escape to LaTeX (needed for minted, svg, etc.). */
+  shellEscape?: boolean
+  /** Fast single-pass compile (skips bibliography and extra cross-ref passes). */
+  draftMode?: boolean
+}
+
+export interface CompileStageEvent {
+  stage: string
+  detail?: string
+}
+
+export interface ProjectOutlineItem {
+  /** 0 = part, 1 = chapter, 2 = section, ... 6 = subparagraph. */
+  level: number
+  title: string
+  line: number
+  /** Project-relative file path. */
+  file: string
+}
+
+export interface ProjectPreambleContext {
+  macros: Record<string, string>
+  graphicsPaths: string[]
+  language: string | null
+  needsUnicodeEngine: boolean
+  files: string[]
 }
 
 export interface FileNode {
@@ -199,24 +229,34 @@ export interface UnderleafApi {
   /** Deletes the build folder so the next compile starts from scratch. */
   clearCache(): Promise<void>
   readPdf(): Promise<Uint8Array | null>
+  /** Returns a privileged streaming URL (`underleaf-pdf://...`) for the compiled PDF, or null. */
+  getPdfUrl(): Promise<string | null>
   openPdfExternally(): Promise<void>
   exportPdf(): Promise<string | null>
   syncForward(file: string, line: number, column: number): Promise<SyncTexBox[]>
   syncInverse(page: number, x: number, y: number): Promise<SyncTexSource | null>
+  onCompileStage(cb: (stage: CompileStageEvent) => void): () => void
 
   wordCount(): Promise<WordCount>
-  search(opts: SearchOptions): Promise<SearchFileResult[]>
+  search(opts: SearchOptions, overrides?: Record<string, string>): Promise<SearchFileResult[]>
   replaceAll(opts: SearchOptions, replacement: string): Promise<{ files: string[]; replacements: number }>
   getSymbols(): Promise<ProjectSymbols>
+  getProjectOutline(): Promise<ProjectOutlineItem[]>
+  getPreambleContext(): Promise<ProjectPreambleContext>
 
   gitStatus(): Promise<GitStatus>
   gitInit(): Promise<void>
   gitCommit(message: string): Promise<void>
   gitDiff(path: string): Promise<string>
+  gitStage(path: string): Promise<void>
+  gitUnstage(path: string): Promise<void>
+  gitDiscard(path: string): Promise<void>
+  gitIgnorePattern(pattern: string): Promise<void>
   gitPush(): Promise<string>
   gitPull(): Promise<string>
 
   lspStart(opts: LspOptions): Promise<LspStatus>
+  lspReconfigure(opts: LspOptions): Promise<void>
   lspSend(message: string): void
   onLspMessage(cb: (message: string) => void): () => void
 
@@ -230,6 +270,8 @@ export interface UnderleafApi {
 
   onFsChange(cb: (e: FsChangeEvent) => void): () => void
   onMenu(cb: (command: MenuCommand) => void): () => void
+  onCloseRequest(cb: () => void): () => void
+  confirmClose(): void
 }
 
 export type MenuCommand =
@@ -238,6 +280,7 @@ export type MenuCommand =
   | 'open-project'
   | 'new-project'
   | 'close-project'
+  | 'close-tab'
   | 'new-file'
   | 'settings'
   | 'toggle-logs'
@@ -250,4 +293,10 @@ export type MenuCommand =
   | 'export-pdf'
   | 'sync-to-pdf'
   | 'toggle-outline'
+  | 'toggle-sidebar'
+  | 'toggle-visual'
+  | 'quick-open'
+  | 'next-error'
+  | 'prev-error'
+  | 'pdf-search'
   | 'git'

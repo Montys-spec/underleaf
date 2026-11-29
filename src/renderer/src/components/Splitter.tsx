@@ -9,13 +9,17 @@ export function Splitter({ onDrag, onDoubleClick }: { onDrag: (clientX: number) 
       el.setPointerCapture(e.pointerId)
       document.body.classList.add('resizing')
       const move = (ev: PointerEvent) => onDrag(ev.clientX)
-      const up = () => {
+      const finish = () => {
         document.body.classList.remove('resizing')
         el.removeEventListener('pointermove', move)
-        el.removeEventListener('pointerup', up)
+        el.removeEventListener('pointerup', finish)
+        el.removeEventListener('pointercancel', finish)
+        el.removeEventListener('lostpointercapture', finish)
       }
       el.addEventListener('pointermove', move)
-      el.addEventListener('pointerup', up)
+      el.addEventListener('pointerup', finish)
+      el.addEventListener('pointercancel', finish)
+      el.addEventListener('lostpointercapture', finish)
     },
     [onDrag]
   )

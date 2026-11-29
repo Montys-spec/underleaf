@@ -1,4 +1,4 @@
-import { useEffect, useState, type DragEvent, type MouseEvent } from 'react'
+import { memo, useEffect, useState, type DragEvent, type MouseEvent } from 'react'
 import type { FileNode } from '@shared/types'
 import { ChevronIcon, FolderIcon, FolderOpenIcon, NewFileIcon, NewFolderIcon, StarIcon, UploadIcon, fileIconFor } from './icons'
 
@@ -23,7 +23,7 @@ export function parentDir(p: string): string {
   return i === -1 ? '' : p.slice(0, i)
 }
 
-export function FileTree(props: Props) {
+export const FileTree = memo(function FileTree(props: Props) {
   const { tree, activePath } = props
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [selected, setSelected] = useState<FileNode | null>(null)
@@ -161,4 +161,4 @@ export function FileTree(props: Props) {
       </div>
     </div>
   )
-}
+})

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { blockExclusions, proseWords } from '../src/shared/spellScan.ts'
-import { compileHints, documentLanguage, findLabels, findOutline, parseBibEntries, plainTitle } from '../src/shared/texScan.ts'
+import { blockExclusions, countProseWords, proseWords } from '../src/shared/spellScan.ts'
+import { compileHints, documentLanguage, extractPreambleInfo, findLabels, findLatexFoldEndLine, findOutline, parseBibEntries, plainTitle } from '../src/shared/texScan.ts'
 
 const words = (line: string) => proseWords(line).map(([s, e]) => line.slice(s, e))
 
@@ -62,4 +62,105 @@ test('document language comes from babel or polyglossia', () => {
   assert.equal(documentLanguage('\\usepackage[ngerman,main=english]{babel}'), 'en')
   assert.equal(documentLanguage('\\usepackage{polyglossia}\n\\setdefaultlanguage[variant=british]{english}'), 'en')
   assert.equal(documentLanguage('% \\usepackage[french]{babel}\n\\documentclass{article}'), null)
+})
+
+test('spell scanning handles \\verb delimiters, commented \\end, and multi-line single-$ math', () => {
+  assert.deepEqual(words('Run \\verb|foo_bar baz| and \\verb*+qux quux+ now'), ['Run', 'and', 'now'])
+  assert.deepEqual(words('Use \\lstinline|code_word| or \\lstinline[lang=C]{int x} here'), ['Use', 'or', 'here'])
+
+  const commentedEnd = 'Intro\n\\begin{equation}\n% \\end{equation}\nstill math\n\\end{equation}\nOutro'
+  const blocks = blockExclusions(commentedEnd)
+  const covered = (s: string, text: string, ex: [number, number][]) => ex.some(([a, b]) => text.indexOf(s) >= a && text.indexOf(s) < b)
+  assert.ok(covered('still math', commentedEnd, blocks))
+  assert.ok(!covered('Outro', commentedEnd, blocks))
+
+  const multiMath = 'Before $alpha +\nbeta$ after\n\nUnclosed $foo\n\nNext paragraph prose'
+  const multiBlocks = blockExclusions(multiMath)
+  assert.ok(covered('beta', multiMath, multiBlocks))
+  assert.ok(!covered('after', multiMath, multiBlocks))
+  assert.ok(!covered('paragraph', multiMath, multiBlocks))
+
+  assert.equal(countProseWords('\\begin{document}\nHello world $x + y$ \\verb|skipme|.\n\\end{document}'), 2)
+})
+
+test('parseBibEntries handles indented @ entries and escaped quotes', () => {
+  const bib = [
+    '  @article{indented1,',
+    '    title = "A \\"Quoted\\" Study of {M{\\"u}ller}",',
+    '    author = {Ada Lovelace},',
+    '    year = {2024}',
+    '  }',
+    '  @inproceedings{indented2,',
+    '    title = "Second Paper",',
+    '    year = 2025',
+    '  }'
+  ].join('\n')
+  assert.deepEqual(parseBibEntries(bib), [
+    { key: 'indented1', type: 'article', title: 'A "Quoted" Study of M\\"uller', author: 'Ada Lovelace', year: '2024' },
+    { key: 'indented2', type: 'inproceedings', title: 'Second Paper', author: undefined, year: '2025' }
+  ])
+})
+
+test('compileHints recognizes subfiles and extractPreambleInfo collects macros and inputs', () => {
+  assert.deepEqual(compileHints('\\documentclass[../main.tex]{subfiles}\n\\begin{document}\nHi\n\\end{document}'), {
+    root: '../main.tex',
+    standalone: false,
+    subfile: true
+  })
+  const pre = extractPreambleInfo(
+    [
+      '\\documentclass{report}',
+      '\\usepackage[ngerman]{babel}',
+      '\\usepackage{fontspec}',
+      '\\newcommand{\\R}{\\mathbb{R}}',
+      '\\DeclareMathOperator*{\\argmin}{arg\\,min}',
+      '\\graphicspath{{figures/}{plots/}}',
+      '\\input{preamble/macros}',
+      '\\begin{document}',
+      '\\newcommand{\\ignored}{body}',
+      '\\end{document}'
+    ].join('\n')
+  )
+  assert.equal(pre.macros['\\R'], '\\mathbb{R}')
+  assert.equal(pre.macros['\\argmin'], '\\operatorname*{arg\\,min}')
+  assert.equal(pre.macros['\\ignored'], undefined)
+  assert.deepEqual(pre.graphicsPaths, ['figures/', 'plots/'])
+  assert.equal(pre.language, 'de')
+  assert.equal(pre.needsUnicodeEngine, true)
+  assert.deepEqual(pre.inputs, ['preamble/macros'])
+})
+
+test('findLatexFoldEndLine handles 2-line empty envs, same-line end+begin, nesting, and sections', () => {
+  const foldAt = (doc: string, lineIdx: number) => {
+    const lines = doc.split('\n')
+    return findLatexFoldEndLine(lines.length, (i) => lines[i], lineIdx)
+  }
+
+  // 2-line empty env must not produce a zero-length fold.
+  assert.equal(foldAt('\\begin{itemize}\n\\end{itemize}', 0), null)
+
+  // Normal multi-line env folds its body lines (up to line before \end).
+  assert.equal(foldAt('\\begin{itemize}\n  \\item one\n  \\item two\n\\end{itemize}', 0), 2)
+
+  // Same-line \end{itemize} \begin{itemize} must start depth counting at \begin.
+  assert.equal(foldAt('\\begin{itemize}\n  \\item a\n\\end{itemize} \\begin{itemize}\n  \\item b\n\\end{itemize}', 2), 3)
+
+  // Nested same-name environments match the outer \end.
+  assert.equal(foldAt('\\begin{itemize}\n  \\begin{itemize}\n    \\item inner\n  \\end{itemize}\n\\end{itemize}', 0), 3)
+
+  // Sections fold until next equal/higher heading or \end{document}, excluding trailing blank lines.
+  const secDoc = [
+    '\\section{First}',
+    'Body line 1',
+    '\\subsection{Sub}',
+    'Sub body',
+    '',
+    '\\section{Second}',
+    'Second body',
+    '',
+    '\\end{document}'
+  ].join('\n')
+  assert.equal(foldAt(secDoc, 0), 3)
+  assert.equal(foldAt(secDoc, 2), 3)
+  assert.equal(foldAt(secDoc, 5), 6)
 })

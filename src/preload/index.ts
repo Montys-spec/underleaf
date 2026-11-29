@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import type { FsChangeEvent, MenuCommand, UnderleafApi } from '@shared/types'
+import type { CompileStageEvent, FsChangeEvent, MenuCommand, UnderleafApi } from '@shared/types'
 
 function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
   const listener = (_e: Electron.IpcRendererEvent, payload: T): void => cb(payload)
@@ -33,24 +33,33 @@ const api: UnderleafApi = {
   stopCompile: () => ipcRenderer.invoke('compile:stop'),
   clearCache: () => ipcRenderer.invoke('compile:clearCache'),
   readPdf: () => ipcRenderer.invoke('compile:readPdf'),
+  getPdfUrl: () => ipcRenderer.invoke('compile:getPdfUrl'),
   openPdfExternally: () => ipcRenderer.invoke('compile:openPdf'),
   exportPdf: () => ipcRenderer.invoke('compile:exportPdf'),
   syncForward: (file, line, column) => ipcRenderer.invoke('synctex:forward', file, line, column),
   syncInverse: (page, x, y) => ipcRenderer.invoke('synctex:inverse', page, x, y),
+  onCompileStage: (cb) => subscribe<CompileStageEvent>('compile:stage', cb),
 
   wordCount: () => ipcRenderer.invoke('tools:wordCount'),
-  search: (opts) => ipcRenderer.invoke('tools:search', opts),
+  search: (opts, overrides) => ipcRenderer.invoke('tools:search', opts, overrides),
   replaceAll: (opts, replacement) => ipcRenderer.invoke('tools:replaceAll', opts, replacement),
   getSymbols: () => ipcRenderer.invoke('tools:symbols'),
+  getProjectOutline: () => ipcRenderer.invoke('tools:outline'),
+  getPreambleContext: () => ipcRenderer.invoke('tools:preamble'),
 
   gitStatus: () => ipcRenderer.invoke('git:status'),
   gitInit: () => ipcRenderer.invoke('git:init'),
   gitCommit: (message) => ipcRenderer.invoke('git:commit', message),
   gitDiff: (p) => ipcRenderer.invoke('git:diff', p),
+  gitStage: (p) => ipcRenderer.invoke('git:stage', p),
+  gitUnstage: (p) => ipcRenderer.invoke('git:unstage', p),
+  gitDiscard: (p) => ipcRenderer.invoke('git:discard', p),
+  gitIgnorePattern: (pattern) => ipcRenderer.invoke('git:ignorePattern', pattern),
   gitPush: () => ipcRenderer.invoke('git:push'),
   gitPull: () => ipcRenderer.invoke('git:pull'),
 
   lspStart: (opts) => ipcRenderer.invoke('lsp:start', opts),
+  lspReconfigure: (opts) => ipcRenderer.invoke('lsp:reconfigure', opts),
   lspSend: (message) => ipcRenderer.send('lsp:send', message),
   onLspMessage: (cb) => subscribe<string>('lsp:message', cb),
 
@@ -62,7 +71,13 @@ const api: UnderleafApi = {
   setTheme: (theme) => ipcRenderer.send('app:theme', theme),
 
   onFsChange: (cb) => subscribe<FsChangeEvent>('fs:change', cb),
-  onMenu: (cb) => subscribe<MenuCommand>('menu', cb)
+  onMenu: (cb) => subscribe<MenuCommand>('menu', cb),
+  onCloseRequest: (cb) => {
+    const listener = (): void => cb()
+    ipcRenderer.on('app:before-close', listener)
+    return () => ipcRenderer.removeListener('app:before-close', listener)
+  },
+  confirmClose: () => ipcRenderer.send('app:confirm-close')
 }
 
 contextBridge.exposeInMainWorld('underleaf', api)

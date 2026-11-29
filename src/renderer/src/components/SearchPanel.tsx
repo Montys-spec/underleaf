@@ -5,14 +5,16 @@ import { ChevronIcon, fileIconFor } from './icons'
 
 interface Props {
   focusSeq: number
-  /** Saves open editors first, so the search sees what is on screen. */
-  beforeSearch: () => Promise<void>
+  /** Returns unsaved editor buffers so live search includes in-memory edits without saving. */
+  getDirtyOverrides: () => Record<string, string>
+  /** Saves open editors right before running Replace All. */
+  beforeReplace: () => Promise<void>
   onOpenMatch: (file: string, line: number, column: number, length: number) => void
   onReplaced: (files: string[]) => Promise<void>
   confirmReplace: (count: number, files: number, run: () => Promise<void>) => void
 }
 
-export function SearchPanel({ focusSeq, beforeSearch, onOpenMatch, onReplaced, confirmReplace }: Props) {
+export function SearchPanel({ focusSeq, getDirtyOverrides, beforeReplace, onOpenMatch, onReplaced, confirmReplace }: Props) {
   const [query, setQuery] = useState('')
   const [replacement, setReplacement] = useState('')
   const [opts, setOpts] = useState({ regex: false, caseSensitive: false, wholeWord: false })
@@ -33,6 +35,7 @@ export function SearchPanel({ focusSeq, beforeSearch, onOpenMatch, onReplaced, c
   const run = async () => {
     const mine = ++seq.current
     if (!query) {
+      setBusy(false)
       setResults(null)
       setError(null)
       return
@@ -40,14 +43,14 @@ export function SearchPanel({ focusSeq, beforeSearch, onOpenMatch, onReplaced, c
     try {
       if (opts.regex) new RegExp(query, 'u')
     } catch (err) {
+      setBusy(false)
       setError(errorMessage(err))
       setResults(null)
       return
     }
     setBusy(true)
     try {
-      await beforeSearch()
-      const res = await window.underleaf.search(options())
+      const res = await window.underleaf.search(options(), getDirtyOverrides())
       if (mine === seq.current) {
         setResults(res)
         setError(null)
@@ -61,7 +64,7 @@ export function SearchPanel({ focusSeq, beforeSearch, onOpenMatch, onReplaced, c
 
   // Search as you type, after a short pause.
   useEffect(() => {
-    const t = window.setTimeout(run, 250)
+    const t = window.setTimeout(run, 220)
     return () => window.clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, opts])
@@ -71,7 +74,7 @@ export function SearchPanel({ focusSeq, beforeSearch, onOpenMatch, onReplaced, c
   const replaceAll = () => {
     if (!results || total === 0) return
     confirmReplace(total, results.length, async () => {
-      await beforeSearch()
+      await beforeReplace()
       const res = await window.underleaf.replaceAll(options(), replacement)
       await onReplaced(res.files)
       await run()

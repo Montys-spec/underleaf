@@ -1,16 +1,14 @@
 import { redo, undo } from '@codemirror/commands'
-import type { EditorView } from '@codemirror/view'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { currentHeading, HEADINGS, insertFigure, insertLink, insertList, insertMath, insertReference, insertTable, setHeading, toggleCommand } from '../editor/commands'
+import type { EditorManager } from '../editor/manager'
 import { BulletListIcon, ImageIcon, LinkIcon, NumberListIcon, QuoteIcon, RedoIcon, TableIcon, TagIcon, UndoIcon, UploadIcon } from './icons'
 
 export type EditorMode = 'code' | 'visual'
 
 interface Props {
-  view: EditorView
+  manager: EditorManager
   mode: EditorMode
-  /** Changes whenever the cursor moves, so the heading menu follows it. */
-  cursorLine: number
   /** Image files in the project, as paths to use in \includegraphics. */
   images: string[]
   onModeChange: (mode: EditorMode) => void
@@ -19,12 +17,14 @@ interface Props {
 
 type Popover = 'figure' | 'table' | null
 
-export function EditorToolbar({ view, mode, cursorLine, images, onModeChange, onUploadImage }: Props) {
+export const EditorToolbar = memo(function EditorToolbar({ manager, mode, images, onModeChange, onUploadImage }: Props) {
   const [popover, setPopover] = useState<Popover>(null)
   const [grid, setGrid] = useState({ rows: 0, cols: 0 })
   const ref = useRef<HTMLDivElement>(null)
+  const cursor = useSyncExternalStore(manager.subscribeCursor, manager.getCursorSnapshot)
+  const view = manager.view
   const heading = currentHeading(view)
-  void cursorLine
+  void cursor
 
   useEffect(() => {
     if (!popover) return
@@ -148,4 +148,4 @@ export function EditorToolbar({ view, mode, cursorLine, images, onModeChange, on
       </div>
     </div>
   )
-}
+})

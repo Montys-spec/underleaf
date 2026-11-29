@@ -1,11 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { latexmkEntries, parseLatexLog } from '@shared/logParser'
-import { compileHints } from '@shared/texScan'
-import type { CompileResult, Compiler } from '@shared/types'
-import type { Project } from './project'
-import { TOOL_ENV } from './tools'
+import { latexmkEntries, parseLatexLog } from '../shared/logParser.ts'
+import { compileHints, extractPreambleInfo } from '../shared/texScan.ts'
+import type { CompileResult, CompileStageEvent, Compiler } from '../shared/types.ts'
+import { atomicCopyFile, mapLimit, type Project } from './project.ts'
+import { TOOL_ENV } from './tools.ts'
 
 const ENGINE_FLAG: Record<Compiler, string> = {
   pdflatex: '-pdf',
@@ -14,19 +14,68 @@ const ENGINE_FLAG: Record<Compiler, string> = {
 }
 
 const TIMEOUT_MS = 4 * 60 * 1000
+const KILL_GRACE_MS = 2000
+const MAX_OUTPUT_CHARS = 4 * 1024 * 1024
+
+export function parseCompileStage(chunk: string): CompileStageEvent | null {
+  for (const raw of chunk.split(/\r?\n/)) {
+    const line = raw.trim()
+    const run = /^Run number (\d+) of rule '([^']+)'/.exec(line)
+    if (run) {
+      const pass = Number(run[1])
+      const rule = run[2].toLowerCase()
+      if (rule.includes('pdflatex')) return { stage: `pdfLaTeX · pass ${pass}` }
+      if (rule.includes('xelatex')) return { stage: `XeLaTeX · pass ${pass}` }
+      if (rule.includes('lualatex')) return { stage: `LuaLaTeX · pass ${pass}` }
+      if (rule.includes('biber')) return { stage: 'Biber' }
+      if (rule.includes('bibtex')) return { stage: 'BibTeX' }
+      if (rule.includes('glossar')) return { stage: 'Glossaries' }
+      if (rule.includes('makeindex') || rule.includes('index')) return { stage: 'MakeIndex' }
+      return { stage: `${run[2].split(/\s+/)[0]} · pass ${pass}` }
+    }
+    if (/^Running 'biber\b/i.test(line)) return { stage: 'Biber' }
+    if (/^Running 'bibtex\b/i.test(line)) return { stage: 'BibTeX' }
+    if (/^Running 'makeglossaries\b/i.test(line)) return { stage: 'Glossaries' }
+    if (/^Running 'makeindex\b/i.test(line)) return { stage: 'MakeIndex' }
+  }
+  return null
+}
+
+function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid
+  if (pid) {
+    try {
+      process.kill(-pid, signal)
+      return
+    } catch {
+      // Fall back to direct child kill if process group already exited or isn't leader.
+    }
+  }
+  try {
+    child.kill(signal)
+  } catch {
+    // Process already gone.
+  }
+}
 
 export class CompileRunner {
   private child?: ChildProcess
+  private exitPromise?: Promise<void>
   private cancelled = false
 
-  async compile(project: Project, activeFile?: string, savePdf = false): Promise<CompileResult> {
-    this.stop()
+  async compile(
+    project: Project,
+    activeFile?: string,
+    savePdf = false,
+    onStage?: (stage: CompileStageEvent) => void
+  ): Promise<CompileResult> {
+    await this.stopAndWait()
     this.cancelled = false
     const started = Date.now()
     const { mainFile, compiler } = await resolveTarget(project, activeFile)
     const mainAbs = project.resolve(mainFile)
     const jobname = path.basename(mainFile, path.extname(mainFile))
-    const outDir = project.buildDir
+    const outDir = project.buildDirFor(mainFile)
     const pdfPath = path.join(outDir, `${jobname}.pdf`)
     const logPath = path.join(outDir, `${jobname}.log`)
 
@@ -45,10 +94,15 @@ export class CompileRunner {
       '-f',
       '-interaction=nonstopmode',
       '-file-line-error',
-      '-synctex=1',
-      `-outdir=${outDir}`,
-      path.basename(mainAbs)
+      '-synctex=1'
     ]
+    if (project.settings.shellEscape) args.push('-shell-escape')
+    if (project.settings.draftMode) {
+      // Fast single-pass preview: skip bibtex/biber and repeated cross-ref runs.
+      args.push('-bibtex-', '-e', '$max_repeat=1')
+    }
+    args.push(`-outdir=${outDir}`, path.basename(mainAbs))
+
     const env = {
       ...TOOL_ENV,
       // Stop TeX from wrapping log lines at 79 columns, which makes the log parseable.
@@ -62,29 +116,60 @@ export class CompileRunner {
       MKTEXMF: '0'
     }
 
+    onStage?.({ stage: `${{ pdflatex: 'pdfLaTeX', xelatex: 'XeLaTeX', lualatex: 'LuaLaTeX' }[compiler]} · starting` })
+
     let output = ''
-    const exitCode = await new Promise<number | null>((resolve) => {
-      const child = spawn('latexmk', args, { cwd: path.dirname(mainAbs), env })
+    let truncated = false
+    const appendOutput = (chunk: string) => {
+      output += chunk
+      if (output.length > MAX_OUTPUT_CHARS) {
+        output = output.slice(output.length - MAX_OUTPUT_CHARS)
+        truncated = true
+      }
+      if (onStage) {
+        const stage = parseCompileStage(chunk)
+        if (stage) onStage(stage)
+      }
+    }
+
+    let exitCode: number | null = null
+    let resolveExit!: () => void
+    this.exitPromise = new Promise<void>((r) => {
+      resolveExit = r
+    })
+
+    exitCode = await new Promise<number | null>((resolve) => {
+      const child = spawn('latexmk', args, { cwd: path.dirname(mainAbs), env, detached: true })
       this.child = child
-      const timer = setTimeout(() => child.kill('SIGTERM'), TIMEOUT_MS)
-      child.stdout.on('data', (d) => (output += d))
-      child.stderr.on('data', (d) => (output += d))
+      let killTimer: NodeJS.Timeout | undefined
+      const timer = setTimeout(() => {
+        killProcessGroup(child, 'SIGTERM')
+        killTimer = setTimeout(() => killProcessGroup(child, 'SIGKILL'), KILL_GRACE_MS)
+      }, TIMEOUT_MS)
+      child.stdout.on('data', (d) => appendOutput(String(d)))
+      child.stderr.on('data', (d) => appendOutput(String(d)))
       child.on('error', (err) => {
-        output += `\n${err.message}`
+        appendOutput(`\n${err.message}`)
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-          output += '\nlatexmk was not found. Install MacTeX from https://tug.org/mactex/.'
+          appendOutput('\nlatexmk was not found. Install MacTeX from https://tug.org/mactex/.')
         }
       })
       child.on('close', (code) => {
         clearTimeout(timer)
+        if (killTimer) clearTimeout(killTimer)
+        if (this.child === child) this.child = undefined
+        resolveExit()
         resolve(code)
       })
     })
-    this.child = undefined
+    this.exitPromise = undefined
+
+    if (truncated) output = '[output truncated to last 4 MB]\n' + output
 
     const rawLog = await fs.readFile(logPath, 'utf8').catch(() => '')
-    const entries = parseLatexLog(rawLog, { root: project.root, mainDir: project.relative(path.dirname(mainAbs)) })
-    entries.push(...latexmkEntries(output))
+    const parseOpts = { root: project.root, mainDir: project.relative(path.dirname(mainAbs)) }
+    const entries = parseLatexLog(rawLog, parseOpts)
+    entries.push(...latexmkEntries(output, parseOpts))
     const hasPdf = await fs
       .access(pdfPath)
       .then(() => true)
@@ -97,9 +182,12 @@ export class CompileRunner {
     let savedPdf: string | undefined
     if (savePdf && hasPdf && status === 'success') {
       const target = path.join(path.dirname(mainAbs), `${jobname}.pdf`)
+      const targetRel = project.relative(target)
       try {
-        await fs.copyFile(pdfPath, target)
-        savedPdf = project.relative(target)
+        project.markOwnWrite(targetRel)
+        await atomicCopyFile(pdfPath, target)
+        project.markOwnWrite(targetRel)
+        savedPdf = targetRel
       } catch (err) {
         entries.push({ level: 'warning', message: `Could not save the PDF next to ${mainFile}: ${(err as Error).message}` })
       }
@@ -119,46 +207,110 @@ export class CompileRunner {
   }
 
   stop(): void {
-    if (this.child) {
-      this.cancelled = true
-      this.child.kill('SIGTERM')
-    }
+    const child = this.child
+    if (!child) return
+    this.cancelled = true
+    killProcessGroup(child, 'SIGTERM')
+    const force = setTimeout(() => {
+      if (this.child === child) killProcessGroup(child, 'SIGKILL')
+    }, KILL_GRACE_MS)
+    child.once('close', () => clearTimeout(force))
+  }
+
+  async stopAndWait(): Promise<void> {
+    if (!this.child) return
+    const wait = this.exitPromise
+    this.stop()
+    if (wait) await wait
   }
 }
 
 async function mirrorDirectories(project: Project, srcDir: string, outDir: string): Promise<void> {
+  if (!srcDir.startsWith(project.root)) return
+  const dirsToCreate: string[] = []
+  const visited = new Set<string>([srcDir])
+
   const walk = async (dir: string): Promise<void> => {
     const dirents = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
-    for (const d of dirents) {
-      if (!d.isDirectory() || d.name.startsWith('.') || d.name === 'node_modules') continue
+    const subdirs = dirents.filter((d) => d.isDirectory() && !d.name.startsWith('.') && d.name !== 'node_modules')
+    await mapLimit(subdirs, 12, async (d) => {
       const full = path.join(dir, d.name)
-      await fs.mkdir(path.join(outDir, path.relative(srcDir, full)), { recursive: true })
+      const real = await fs.realpath(full).catch(() => full)
+      if (visited.has(real)) return
+      visited.add(real)
+      dirsToCreate.push(path.join(outDir, path.relative(srcDir, full)))
       await walk(full)
+    })
+  }
+  await walk(srcDir)
+  await mapLimit(dirsToCreate, 16, (d) => fs.mkdir(d, { recursive: true }).then(() => undefined))
+}
+
+/** Checks if `mainFile` or any `\input`-ed preamble file requires XeLaTeX/LuaLaTeX. */
+async function preambleNeedsUnicode(project: Project, mainFile: string): Promise<boolean> {
+  const visited = new Set<string>()
+  const queue: string[] = [mainFile]
+  const baseDir = path.dirname(project.resolve(mainFile))
+
+  while (queue.length > 0 && visited.size < 25) {
+    const rel = queue.shift()!
+    if (visited.has(rel)) continue
+    visited.add(rel)
+    let text: string
+    try {
+      text = await fs.readFile(project.resolve(rel), 'utf8')
+    } catch {
+      continue
+    }
+    const info = extractPreambleInfo(text)
+    if (info.needsUnicodeEngine) return true
+    for (const inp of info.inputs) {
+      for (const cand of [inp, `${inp}.tex`, `${inp}.sty`]) {
+        const abs = path.resolve(baseDir, cand)
+        const relCand = project.relative(abs)
+        if (!relCand.startsWith('..') && !visited.has(relCand)) {
+          try {
+            await fs.access(project.resolve(relCand))
+            queue.push(relCand)
+            break
+          } catch {
+            // Try next candidate extension.
+          }
+        }
+      }
     }
   }
-  if (srcDir.startsWith(project.root)) await walk(srcDir)
+  return false
 }
 
 /**
- * Which document to build, and with which engine. A project folder can hold several complete
- * documents (a CV and a cover letter per application), so the open file is compiled when it is
- * one, or when it names its root with `% !TEX root`. Otherwise the project's main file is used.
- * `% !TEX program`, or packages such as fontspec that only work with XeLaTeX or LuaLaTeX,
- * override the project's engine.
+ * Which document to build, and with which engine.
+ * - When `compileTargetMode === 'main'`, always builds `project.settings.mainFile`.
+ * - In `'auto'` mode (default), builds `activeFile` when it is standalone, or follows
+ *   `% !TEX root` / `\documentclass[root]{subfiles}` to its root document.
+ * - `% !TEX program`, or packages such as fontspec (in mainFile or its inputted preamble)
+ *   override the project's engine when pdflatex is selected.
  */
 export async function resolveTarget(project: Project, activeFile?: string): Promise<{ mainFile: string; compiler: Compiler }> {
   const read = (rel: string) => fs.readFile(project.resolve(rel), 'utf8').then(compileHints, () => null)
   let mainFile = project.settings.mainFile
-  if (activeFile?.endsWith('.tex')) {
+  const mode = project.settings.compileTargetMode ?? 'auto'
+  if (mode === 'auto' && activeFile?.endsWith('.tex')) {
     const hints = await read(activeFile)
     if (hints?.root) {
       const root = project.relative(path.resolve(path.dirname(project.resolve(activeFile)), hints.root))
       if (!root.startsWith('..')) mainFile = root
-    } else if (hints?.standalone) mainFile = activeFile
+    } else if (hints?.standalone) {
+      mainFile = activeFile
+    }
   }
   const hints = await read(mainFile)
   const fallback = project.settings.compiler
-  const compiler = hints?.engine ?? (hints?.needsUnicodeEngine && fallback === 'pdflatex' ? 'xelatex' : fallback)
+  let needsUnicode = Boolean(hints?.needsUnicodeEngine)
+  if (!needsUnicode && !hints?.engine && fallback === 'pdflatex') {
+    needsUnicode = await preambleNeedsUnicode(project, mainFile)
+  }
+  const compiler = hints?.engine ?? (needsUnicode && fallback === 'pdflatex' ? 'xelatex' : fallback)
   return { mainFile, compiler }
 }
 

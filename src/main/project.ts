@@ -1,16 +1,91 @@
-import { promises as fs, watch, type FSWatcher } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { promises as fs, realpathSync, watch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
-import type { FileNode, FsChangeEvent, ProjectInfo, ProjectSettings } from '@shared/types'
+import type { FileNode, FsChangeEvent, ProjectInfo, ProjectSettings } from '../shared/types.ts'
 
 export const META_DIR = '.underleaf'
 const SETTINGS_FILE = 'settings.json'
+export const TMP_PREFIX = '.underleaf-tmp-'
 
 /** Entries that never show up in the file tree. */
 const HIDDEN = new Set([META_DIR, '.git', 'node_modules', '.DS_Store', '.Trash'])
 /** LaTeX by-products that may exist from compiles outside Underleaf. */
 const AUX_EXT = /\.(aux|log|fls|fdb_latexmk|synctex\.gz|synctex|out|toc|lof|lot|bbl|blg|bcf|run\.xml|nav|snm|vrb|xdv|dvi|idx|ilg|ind|glo|gls|glg)$/
 
-const DEFAULT_SETTINGS: ProjectSettings = { mainFile: 'main.tex', compiler: 'pdflatex' }
+const DEFAULT_SETTINGS: ProjectSettings = {
+  mainFile: 'main.tex',
+  compiler: 'pdflatex',
+  compileTargetMode: 'auto',
+  shellEscape: false,
+  draftMode: false
+}
+
+const OWN_WRITE_TTL_MS = 1500
+const OWN_WRITE_PRUNE_MS = 10_000
+
+/** Runs an async mapper with bounded concurrency. */
+export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const idx = next++
+      results[idx] = await fn(items[idx], idx)
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
+
+function makeTmpPath(targetPath: string): string {
+  const dir = path.dirname(targetPath)
+  const rand = Math.random().toString(36).slice(2, 8)
+  return path.join(dir, `${TMP_PREFIX}${process.pid}-${Date.now()}-${rand}`)
+}
+
+/** Writes a file atomically via a sibling temp file and rename, cleaning up on error. */
+export async function atomicWriteFile(filePath: string, data: string | Uint8Array): Promise<void> {
+  const tmp = makeTmpPath(filePath)
+  try {
+    await fs.writeFile(tmp, data, typeof data === 'string' ? 'utf8' : undefined)
+    await fs.rename(tmp, filePath)
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {})
+    throw err
+  }
+}
+
+/** Copies a file atomically via a sibling temp file and rename, cleaning up on error. */
+export async function atomicCopyFile(srcPath: string, destPath: string): Promise<void> {
+  const tmp = makeTmpPath(destPath)
+  try {
+    await fs.copyFile(srcPath, tmp)
+    await fs.rename(tmp, destPath)
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => {})
+    throw err
+  }
+}
+
+/** Deterministic, collision-free subdirectory name under `.underleaf/build/` for a given `.tex` path. */
+export function buildNamespace(relPath: string): string {
+  const normalized = relPath.split(path.sep).join('/').replace(/^\.\//, '')
+  const stem = path.posix
+    .basename(normalized, path.posix.extname(normalized))
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .slice(0, 32) || 'doc'
+  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 8)
+  return `${stem}-${hash}`
+}
+
+function safeRealpathSync(p: string): string {
+  try {
+    return realpathSync(p)
+  } catch {
+    return path.resolve(p)
+  }
+}
 
 export class Project {
   readonly root: string
@@ -21,7 +96,7 @@ export class Project {
   private ownWrites = new Map<string, number>()
 
   constructor(root: string) {
-    this.root = path.resolve(root)
+    this.root = safeRealpathSync(path.resolve(root))
   }
 
   get name(): string {
@@ -36,10 +111,15 @@ export class Project {
     return path.join(this.metaDir, 'build')
   }
 
+  /** Namespaced build output directory for a specific document so multiple `main.tex` files never collide. */
+  buildDirFor(mainFile: string): string {
+    return path.join(this.buildDir, buildNamespace(mainFile))
+  }
+
   async load(): Promise<void> {
     await fs.mkdir(this.metaDir, { recursive: true })
     // Keep build output out of git without touching the user's own .gitignore.
-    await fs.writeFile(path.join(this.metaDir, '.gitignore'), '*\n')
+    await atomicWriteFile(path.join(this.metaDir, '.gitignore'), '*\n')
     try {
       const raw = await fs.readFile(path.join(this.metaDir, SETTINGS_FILE), 'utf8')
       this.settings = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) }
@@ -51,7 +131,7 @@ export class Project {
 
   async saveSettings(settings: ProjectSettings): Promise<ProjectSettings> {
     this.settings = { ...DEFAULT_SETTINGS, ...settings }
-    await fs.writeFile(path.join(this.metaDir, SETTINGS_FILE), JSON.stringify(this.settings, null, 2) + '\n')
+    await atomicWriteFile(path.join(this.metaDir, SETTINGS_FILE), JSON.stringify(this.settings, null, 2) + '\n')
     return this.settings
   }
 
@@ -60,11 +140,30 @@ export class Project {
     return { root: this.root, name: this.name, settings: this.settings, tree, texFiles: collectTex(tree) }
   }
 
-  /** Resolves a project-relative path and refuses anything that escapes the root. */
+  /** Resolves a project-relative path and refuses anything (including symlinks) that escapes the root. */
   resolve(rel: string): string {
     const full = path.resolve(this.root, rel)
     if (full !== this.root && !full.startsWith(this.root + path.sep)) {
       throw new Error(`Path is outside the project: ${rel}`)
+    }
+    // Verify the deepest existing path component does not resolve via symlink outside project root.
+    let probe = full
+    while (true) {
+      try {
+        const real = realpathSync(probe)
+        if (real !== this.root && !real.startsWith(this.root + path.sep)) {
+          throw new Error(`Path escapes project via symlink: ${rel}`)
+        }
+        break
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          const parent = path.dirname(probe)
+          if (parent === probe) break
+          probe = parent
+          continue
+        }
+        throw err
+      }
     }
     return full
   }
@@ -73,35 +172,73 @@ export class Project {
     return path.relative(this.root, full).split(path.sep).join('/')
   }
 
-  async readTree(dir = this.root): Promise<FileNode[]> {
-    const dirents = await fs.readdir(dir, { withFileTypes: true })
-    const nodes: FileNode[] = []
-    for (const d of dirents) {
-      if (HIDDEN.has(d.name) || d.name.startsWith('.')) continue
-      const full = path.join(dir, d.name)
-      if (d.isDirectory()) {
-        nodes.push({ name: d.name, path: this.relative(full), type: 'dir', children: await this.readTree(full) })
-      } else if (d.isFile() && !AUX_EXT.test(d.name)) {
-        nodes.push({ name: d.name, path: this.relative(full), type: 'file' })
-      }
+  /** Atomically writes a project file and suppresses the resulting watcher echo. */
+  async writeFileAtomic(rel: string, content: string): Promise<void> {
+    const full = this.resolve(rel)
+    this.markOwnWrite(rel)
+    await atomicWriteFile(full, content)
+  }
+
+  async readTree(dir = this.root, visited = new Set<string>([this.root])): Promise<FileNode[]> {
+    let dirents
+    try {
+      dirents = await fs.readdir(dir, { withFileTypes: true })
+    } catch {
+      return []
     }
+    const entries = dirents.filter((d) => !HIDDEN.has(d.name) && !d.name.startsWith('.') && !d.name.startsWith(TMP_PREFIX))
+    const resolved = await mapLimit(entries, 12, async (d): Promise<FileNode | null> => {
+      const full = path.join(dir, d.name)
+      try {
+        if (d.isSymbolicLink()) {
+          const real = await fs.realpath(full)
+          if (real !== this.root && !real.startsWith(this.root + path.sep)) return null
+          const stat = await fs.stat(real)
+          if (stat.isDirectory()) {
+            if (visited.has(real)) return null
+            const nextVisited = new Set(visited)
+            nextVisited.add(real)
+            return { name: d.name, path: this.relative(full), type: 'dir', children: await this.readTree(full, nextVisited) }
+          }
+          if (stat.isFile() && !AUX_EXT.test(d.name)) {
+            return { name: d.name, path: this.relative(full), type: 'file' }
+          }
+          return null
+        }
+        if (d.isDirectory()) {
+          const real = await fs.realpath(full).catch(() => full)
+          if (visited.has(real)) return null
+          const nextVisited = new Set(visited)
+          nextVisited.add(real)
+          return { name: d.name, path: this.relative(full), type: 'dir', children: await this.readTree(full, nextVisited) }
+        }
+        if (d.isFile() && !AUX_EXT.test(d.name)) {
+          return { name: d.name, path: this.relative(full), type: 'file' }
+        }
+      } catch {
+        // Broken symlink or unreadable entry: skip gracefully.
+      }
+      return null
+    })
+    const nodes = resolved.filter((n): n is FileNode => n !== null)
     return nodes.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name, undefined, { numeric: true }) : a.type === 'dir' ? -1 : 1))
   }
 
   async detectMainFile(): Promise<string | undefined> {
     const texFiles = collectTex(await this.readTree())
     const candidates: string[] = []
-    for (const f of texFiles) {
+    await mapLimit(texFiles, 12, async (f) => {
       try {
         const head = (await fs.readFile(this.resolve(f), 'utf8')).slice(0, 20000)
-        if (/^[^%\n]*\\documentclass/m.test(head)) candidates.push(f)
+        if (/^[^%\n]*\\documentclass\b(?!.*\{subfiles\})/m.test(head)) candidates.push(f)
       } catch {
         // Unreadable files are simply not candidates.
       }
-    }
+    })
     const preferred = ['main.tex', 'thesis.tex', 'paper.tex', 'report.tex', 'document.tex']
     candidates.sort((a, b) => {
-      const pa = preferred.indexOf(a), pb = preferred.indexOf(b)
+      const pa = preferred.indexOf(a),
+        pb = preferred.indexOf(b)
       if (pa !== pb) return (pa === -1 ? 99 : pa) - (pb === -1 ? 99 : pb)
       return a.split('/').length - b.split('/').length || a.localeCompare(b)
     })
@@ -109,37 +246,65 @@ export class Project {
   }
 
   markOwnWrite(rel: string): void {
-    this.ownWrites.set(rel, Date.now())
+    const now = Date.now()
+    const normalized = rel.split(path.sep).join('/')
+    this.ownWrites.set(normalized, now)
+    // Prune stale entries so ownWrites stays bounded in long-running sessions.
+    if (this.ownWrites.size > 32) {
+      for (const [k, ts] of this.ownWrites) {
+        if (now - ts > OWN_WRITE_PRUNE_MS) this.ownWrites.delete(k)
+      }
+    }
+  }
+
+  isOwnWrite(rel: string): boolean {
+    const normalized = rel.split(path.sep).join('/')
+    const ts = this.ownWrites.get(normalized)
+    if (ts === undefined) return false
+    if (Date.now() - ts < OWN_WRITE_TTL_MS) return true
+    this.ownWrites.delete(normalized)
+    return false
   }
 
   watch(onChange: (e: FsChangeEvent) => void): void {
-    this.watcher = watch(this.root, { recursive: true }, (event, filename) => {
-      if (!filename) return
-      const rel = filename.split(path.sep).join('/')
-      const top = rel.split('/')[0]
-      if (top === META_DIR || top === '.git' || top === 'node_modules') return
-      const key = event === 'rename' ? '__tree__' : rel
-      clearTimeout(this.debounce.get(key))
-      this.debounce.set(
-        key,
-        setTimeout(() => {
-          this.debounce.delete(key)
-          if (event === 'rename') {
-            onChange({ kind: 'tree' })
-            return
-          }
-          const own = this.ownWrites.get(rel)
-          if (own && Date.now() - own < 1500) return
-          onChange({ kind: 'file', path: rel })
-        }, 150)
-      )
-    })
+    try {
+      this.watcher = watch(this.root, { recursive: true }, (event, filename) => {
+        if (!filename) return
+        const rel = filename.split(path.sep).join('/')
+        const base = path.posix.basename(rel)
+        if (base.startsWith(TMP_PREFIX)) return
+        const top = rel.split('/')[0]
+        if (top === META_DIR || top === '.git' || top === 'node_modules') return
+        if (this.isOwnWrite(rel)) return
+        const key = event === 'rename' ? '__tree__' : rel
+        clearTimeout(this.debounce.get(key))
+        this.debounce.set(
+          key,
+          setTimeout(() => {
+            this.debounce.delete(key)
+            if (this.isOwnWrite(rel)) return
+            if (event === 'rename') {
+              onChange({ kind: 'tree' })
+              return
+            }
+            onChange({ kind: 'file', path: rel })
+          }, 150)
+        )
+      })
+      this.watcher.on('error', (err) => {
+        console.warn('[watcher]', err.message)
+      })
+    } catch (err) {
+      console.warn('[watcher] could not start:', (err as Error).message)
+    }
   }
 
   close(): void {
     this.watcher?.close()
+    this.watcher = undefined
     for (const t of this.debounce.values()) clearTimeout(t)
     this.debounce.clear()
+    this.ownWrites.clear()
   }
 }
 

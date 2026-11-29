@@ -1,19 +1,32 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell, type MenuItemConstructorOptions } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, protocol, shell, type MenuItemConstructorOptions } from 'electron'
 import { promises as fs, existsSync, statSync } from 'node:fs'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type { LspOptions, MenuCommand, ProjectInfo, ProjectSettings, RecentProject, SearchOptions, ThemePreference } from '@shared/types'
 import { CompileRunner } from './compiler'
-import { gitCommit, gitDiff, gitInit, gitPull, gitPush, gitStatus } from './git'
+import { gitCommit, gitDiff, gitDiscard, gitIgnorePattern, gitInit, gitPull, gitPush, gitStage, gitStatus, gitUnstage } from './git'
 import { TexlabBridge } from './lsp'
-import { Project } from './project'
-import { projectSymbols, replaceInProject, searchProject, wordCount } from './projectTools'
+import { atomicWriteFile, Project } from './project'
+import { projectOutline, projectPreambleContext, projectSymbols, replaceInProject, searchProject, wordCount } from './projectTools'
 import { SpellService } from './spell'
 import { forwardSearch, inverseSearch } from './synctex'
 import { getTemplate, listTemplates } from './templates'
 
+// Register custom scheme for streaming compiled PDFs directly to pdf.js without cloning buffers over IPC.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'underleaf-pdf',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true, bypassCSP: true }
+  }
+])
+
 let win: BrowserWindow | null = null
 let project: Project | null = null
 let pendingOpen: string | null = initialProjectFromArgs()
+let pdfVersion = 0
+let closingConfirmed = false
+let closeTimer: NodeJS.Timeout | undefined
+
 const runner = new CompileRunner()
 // Helper binaries ship in the app bundle; in development they live in resources/bin.
 const bundledBin = app.isPackaged ? path.join(process.resourcesPath, 'bin') : path.join(app.getAppPath(), 'resources', 'bin')
@@ -23,18 +36,26 @@ const spell = new SpellService(bundledBin)
 
 const recentFile = (): string => path.join(app.getPath('userData'), 'recent-projects.json')
 
+function resolveProjectRoot(candidate: string): string | null {
+  const full = path.resolve(candidate)
+  try {
+    const st = statSync(full)
+    if (st.isDirectory() && !full.endsWith('.app')) return full
+    if (st.isFile() && /\.(tex|bib|sty|cls|ltx)$/i.test(full)) return path.dirname(full)
+  } catch {
+    // Not a readable path.
+  }
+  return null
+}
+
 function initialProjectFromArgs(): string | null {
   const candidates = [process.env.UNDERLEAF_OPEN, ...process.argv.slice(1)]
   for (const c of candidates) {
     if (!c || c.startsWith('-')) continue
-    const full = path.resolve(c)
-    try {
-      if (statSync(full).isDirectory() && !full.endsWith('.app') && full !== process.cwd()) return full
-    } catch {
-      // Not a path; ignore.
-    }
+    const root = resolveProjectRoot(c)
+    if (root && root !== process.cwd()) return root
   }
-  return process.env.UNDERLEAF_OPEN ? path.resolve(process.env.UNDERLEAF_OPEN) : null
+  return process.env.UNDERLEAF_OPEN ? resolveProjectRoot(process.env.UNDERLEAF_OPEN) : null
 }
 
 async function readRecent(): Promise<RecentProject[]> {
@@ -50,14 +71,15 @@ async function addRecent(p: Project): Promise<void> {
   const list = (await readRecent()).filter((r) => r.root !== p.root)
   list.unshift({ root: p.root, name: p.name, openedAt: Date.now() })
   await fs.mkdir(path.dirname(recentFile()), { recursive: true })
-  await fs.writeFile(recentFile(), JSON.stringify(list.slice(0, 15), null, 2))
+  await atomicWriteFile(recentFile(), JSON.stringify(list.slice(0, 15), null, 2))
   app.addRecentDocument(p.root)
 }
 
 async function openProject(root: string): Promise<ProjectInfo> {
   project?.close()
-  runner.stop()
+  await runner.stopAndWait()
   builtFile = undefined
+  pdfVersion++
   texlab.stop()
   const p = new Project(root)
   await p.load()
@@ -72,10 +94,18 @@ async function openProject(root: string): Promise<ProjectInfo> {
 /** The document the last compile built; the preview, SyncTeX and export use its PDF. */
 let builtFile: string | undefined
 
+function activeBuiltFile(p: Project): string {
+  return builtFile ?? p.settings.mainFile
+}
+
 function pdfPath(p: Project): string {
-  const file = builtFile ?? p.settings.mainFile
+  const file = activeBuiltFile(p)
   const job = path.basename(file, path.extname(file))
-  return path.join(p.buildDir, `${job}.pdf`)
+  return path.join(p.buildDirFor(file), `${job}.pdf`)
+}
+
+function mainDirPath(p: Project): string {
+  return path.dirname(p.resolve(activeBuiltFile(p)))
 }
 
 function requireProject(): Project {
@@ -85,6 +115,18 @@ function requireProject(): Project {
 
 function sendMenu(command: MenuCommand): void {
   win?.webContents.send('menu', command)
+}
+
+function uniqueDestPath(p: Project, targetDir: string, filename: string): string {
+  const ext = path.extname(filename)
+  const stem = path.basename(filename, ext)
+  let candidate = p.resolve(path.posix.join(targetDir, filename))
+  if (!existsSync(candidate)) return candidate
+  for (let n = 2; n < 10_000; n++) {
+    candidate = p.resolve(path.posix.join(targetDir, `${stem}-${n}${ext}`))
+    if (!existsSync(candidate)) return candidate
+  }
+  throw new Error(`Too many files named "${filename}" in this folder.`)
 }
 
 function buildMenu(): void {
@@ -98,7 +140,9 @@ function buildMenu(): void {
         { role: 'recentDocuments', submenu: [{ role: 'clearRecentDocuments' }] },
         { type: 'separator' },
         { label: 'New File…', accelerator: 'CmdOrCtrl+N', click: () => sendMenu('new-file') },
+        { label: 'Quick Open…', accelerator: 'CmdOrCtrl+P', click: () => sendMenu('quick-open') },
         { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => sendMenu('save') },
+        { label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: () => sendMenu('close-tab') },
         { type: 'separator' },
         { label: 'Export PDF…', accelerator: 'CmdOrCtrl+Shift+E', click: () => sendMenu('export-pdf') },
         { type: 'separator' },
@@ -123,11 +167,17 @@ function buildMenu(): void {
     {
       label: 'View',
       submenu: [
+        { label: 'Toggle Sidebar', accelerator: 'CmdOrCtrl+\\', click: () => sendMenu('toggle-sidebar') },
+        { label: 'Toggle Code / Visual Editor', accelerator: 'CmdOrCtrl+Shift+V', click: () => sendMenu('toggle-visual') },
         { label: 'Toggle Logs', accelerator: 'CmdOrCtrl+L', click: () => sendMenu('toggle-logs') },
         { label: 'Toggle Outline', accelerator: 'CmdOrCtrl+Shift+O', click: () => sendMenu('toggle-outline') },
         { label: 'Source Control', accelerator: 'CmdOrCtrl+Shift+G', click: () => sendMenu('git') },
         { type: 'separator' },
+        { label: 'Next Error', accelerator: 'F8', click: () => sendMenu('next-error') },
+        { label: 'Previous Error', accelerator: 'Shift+F8', click: () => sendMenu('prev-error') },
+        { type: 'separator' },
         { label: 'Show Position in PDF', accelerator: 'CmdOrCtrl+J', click: () => sendMenu('sync-to-pdf') },
+        { label: 'Find in PDF', accelerator: 'CmdOrCtrl+Alt+F', click: () => sendMenu('pdf-search') },
         { type: 'separator' },
         { label: 'Zoom PDF In', accelerator: 'CmdOrCtrl+=', click: () => sendMenu('zoom-in') },
         { label: 'Zoom PDF Out', accelerator: 'CmdOrCtrl+-', click: () => sendMenu('zoom-out') },
@@ -146,9 +196,36 @@ function buildMenu(): void {
         { label: 'Word Count', accelerator: 'CmdOrCtrl+Shift+C', click: () => sendMenu('word-count') }
       ]
     },
-    { role: 'windowMenu' }
+    {
+      label: 'Window',
+      submenu: [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'front' }]
+    }
   ]
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+}
+
+function registerPdfProtocol(): void {
+  const corsHeaders = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Range',
+    'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Length, Content-Range'
+  }
+  protocol.handle('underleaf-pdf', async (req) => {
+    if (req.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders })
+    }
+    if (!project) return new Response('No project open', { status: 404, headers: corsHeaders })
+    const file = pdfPath(project)
+    if (!existsSync(file)) return new Response('PDF not found', { status: 404, headers: corsHeaders })
+    const res = await net.fetch(pathToFileURL(file).toString())
+    const headers = new Headers(res.headers)
+    headers.set('Content-Type', 'application/pdf')
+    headers.set('Cache-Control', 'no-store')
+    headers.set('Accept-Ranges', 'bytes')
+    for (const [k, v] of Object.entries(corsHeaders)) headers.set(k, v)
+    return new Response(res.body, { status: res.status, headers })
+  })
 }
 
 function registerIpc(): void {
@@ -181,19 +258,24 @@ function registerIpc(): void {
     for (const [rel, content] of Object.entries(template.files)) {
       const dest = path.join(res.filePath, rel)
       await fs.mkdir(path.dirname(dest), { recursive: true })
-      await fs.writeFile(dest, content)
+      await atomicWriteFile(dest, content)
     }
     if (template.compiler) {
       await fs.mkdir(path.join(res.filePath, '.underleaf'), { recursive: true })
-      await fs.writeFile(path.join(res.filePath, '.underleaf', 'settings.json'), JSON.stringify({ mainFile: 'main.tex', compiler: template.compiler }, null, 2))
+      await atomicWriteFile(
+        path.join(res.filePath, '.underleaf', 'settings.json'),
+        JSON.stringify({ mainFile: 'main.tex', compiler: template.compiler }, null, 2)
+      )
     }
     return openProject(res.filePath)
   })
-  ipcMain.handle('project:close', () => {
-    runner.stop()
+  ipcMain.handle('project:close', async () => {
+    await runner.stopAndWait()
     texlab.stop()
     project?.close()
     project = null
+    builtFile = undefined
+    pdfVersion++
     win?.setTitle('Underleaf')
     win?.setRepresentedFilename('')
   })
@@ -203,15 +285,14 @@ function registerIpc(): void {
   ipcMain.handle('fs:read', (_e, rel: string) => fs.readFile(requireProject().resolve(rel), 'utf8'))
   ipcMain.handle('fs:readBinary', async (_e, rel: string) => new Uint8Array(await fs.readFile(requireProject().resolve(rel))))
   ipcMain.handle('fs:write', async (_e, rel: string, content: string) => {
-    const p = requireProject()
-    p.markOwnWrite(rel)
-    await fs.writeFile(p.resolve(rel), content, 'utf8')
+    await requireProject().writeFileAtomic(rel, content)
   })
   ipcMain.handle('fs:createFile', async (_e, rel: string) => {
-    const full = requireProject().resolve(rel)
+    const p = requireProject()
+    const full = p.resolve(rel)
     if (existsSync(full)) throw new Error(`"${rel}" already exists.`)
     await fs.mkdir(path.dirname(full), { recursive: true })
-    await fs.writeFile(full, '')
+    await atomicWriteFile(full, '')
   })
   ipcMain.handle('fs:createFolder', async (_e, rel: string) => {
     const full = requireProject().resolve(rel)
@@ -230,28 +311,42 @@ function registerIpc(): void {
   ipcMain.handle('fs:import', async (_e, targetDir: string, sources?: string[]) => {
     const p = requireProject()
     if (!sources) {
-      const res = await dialog.showOpenDialog(win!, { title: 'Upload Files', buttonLabel: 'Add to Project', properties: ['openFile', 'multiSelections'] })
+      const res = await dialog.showOpenDialog(win!, {
+        title: 'Upload Files',
+        buttonLabel: 'Add to Project',
+        properties: ['openFile', 'multiSelections']
+      })
       if (res.canceled) return []
       sources = res.filePaths
     }
     const added: string[] = []
     for (const src of sources) {
-      const dest = p.resolve(path.posix.join(targetDir, path.basename(src)))
-      if (dest === src) continue
-      await fs.cp(src, dest, { recursive: true })
+      const srcResolved = path.resolve(src)
+      const directDest = p.resolve(path.posix.join(targetDir, path.basename(src)))
+      if (directDest === srcResolved) continue
+      const dest = uniqueDestPath(p, targetDir, path.basename(src))
+      await fs.mkdir(path.dirname(dest), { recursive: true })
+      await fs.cp(srcResolved, dest, { recursive: true })
       added.push(p.relative(dest))
     }
     return added
   })
 
   ipcMain.handle('compile:run', async (_e, activeFile?: string, savePdf?: boolean) => {
-    const res = await runner.compile(requireProject(), activeFile, savePdf)
-    if (res.status !== 'cancelled') builtFile = res.mainFile
+    const p = requireProject()
+    const res = await runner.compile(p, activeFile, savePdf, (stage) => {
+      win?.webContents.send('compile:stage', stage)
+    })
+    if (res.status !== 'cancelled') {
+      builtFile = res.mainFile
+      pdfVersion++
+      texlab.updateAuxDir(p.buildDirFor(res.mainFile))
+    }
     return res
   })
-  ipcMain.handle('compile:stop', () => runner.stop())
+  ipcMain.handle('compile:stop', () => runner.stopAndWait())
   ipcMain.handle('compile:clearCache', async () => {
-    runner.stop()
+    await runner.stopAndWait()
     await fs.rm(requireProject().buildDir, { recursive: true, force: true })
   })
   ipcMain.handle('compile:readPdf', async () => {
@@ -260,6 +355,10 @@ function registerIpc(): void {
     } catch {
       return null
     }
+  })
+  ipcMain.handle('compile:getPdfUrl', () => {
+    const p = requireProject()
+    return existsSync(pdfPath(p)) ? `underleaf-pdf://current/document.pdf?v=${pdfVersion}` : null
   })
   ipcMain.handle('compile:openPdf', async () => {
     const err = await shell.openPath(pdfPath(requireProject()))
@@ -280,29 +379,54 @@ function registerIpc(): void {
   })
   ipcMain.handle('synctex:forward', (_e, rel: string, line: number, column: number) => {
     const p = requireProject()
-    return forwardSearch(pdfPath(p), p.resolve(rel), line, column)
+    return forwardSearch(pdfPath(p), p.resolve(rel), line, column, mainDirPath(p))
   })
   ipcMain.handle('synctex:inverse', async (_e, page: number, x: number, y: number) => {
     const p = requireProject()
-    const hit = await inverseSearch(pdfPath(p), page, x, y)
+    const hit = await inverseSearch(pdfPath(p), page, x, y, mainDirPath(p))
     if (!hit) return null
     const rel = p.relative(hit.file)
     return rel.startsWith('..') ? null : { ...hit, file: rel }
   })
 
   ipcMain.handle('tools:wordCount', () => wordCount(requireProject()))
-  ipcMain.handle('tools:search', (_e, opts: SearchOptions) => searchProject(requireProject(), opts))
+  ipcMain.handle('tools:search', (_e, opts: SearchOptions, overrides?: Record<string, string>) => searchProject(requireProject(), opts, overrides))
   ipcMain.handle('tools:replaceAll', (_e, opts: SearchOptions, replacement: string) => replaceInProject(requireProject(), opts, replacement))
   ipcMain.handle('tools:symbols', () => projectSymbols(requireProject()))
+  ipcMain.handle('tools:outline', () => projectOutline(requireProject()))
+  ipcMain.handle('tools:preamble', () => projectPreambleContext(requireProject()))
 
   ipcMain.handle('git:status', () => gitStatus(requireProject().root))
   ipcMain.handle('git:init', () => gitInit(requireProject().root))
   ipcMain.handle('git:commit', (_e, message: string) => gitCommit(requireProject().root, message))
-  ipcMain.handle('git:diff', (_e, rel: string) => gitDiff(requireProject().root, rel))
+  ipcMain.handle('git:diff', (_e, rel: string) => {
+    const p = requireProject()
+    return gitDiff(p.root, p.relative(p.resolve(rel)))
+  })
+  ipcMain.handle('git:stage', (_e, rel: string) => {
+    const p = requireProject()
+    return gitStage(p.root, p.relative(p.resolve(rel)))
+  })
+  ipcMain.handle('git:unstage', (_e, rel: string) => {
+    const p = requireProject()
+    return gitUnstage(p.root, p.relative(p.resolve(rel)))
+  })
+  ipcMain.handle('git:discard', (_e, rel: string) => {
+    const p = requireProject()
+    return gitDiscard(p.root, p.relative(p.resolve(rel)), (abs) => shell.trashItem(abs))
+  })
+  ipcMain.handle('git:ignorePattern', (_e, pattern: string) => gitIgnorePattern(requireProject().root, pattern))
   ipcMain.handle('git:push', () => gitPush(requireProject().root))
   ipcMain.handle('git:pull', () => gitPull(requireProject().root))
 
-  ipcMain.handle('lsp:start', (_e, opts: LspOptions) => texlab.start(requireProject().root, opts))
+  ipcMain.handle('lsp:start', (_e, opts: LspOptions) => {
+    const p = requireProject()
+    return texlab.start(p.root, opts, p.buildDirFor(activeBuiltFile(p)))
+  })
+  ipcMain.handle('lsp:reconfigure', (_e, opts: LspOptions) => {
+    const p = project
+    texlab.reconfigure(opts, p ? p.buildDirFor(activeBuiltFile(p)) : undefined)
+  })
   ipcMain.on('lsp:send', (_e, message: string) => texlab.send(message))
 
   ipcMain.handle('spell:check', (_e, words: string[], lang: string | null) => spell.check(words, lang))
@@ -314,9 +438,16 @@ function registerIpc(): void {
     nativeTheme.themeSource = theme
     win?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#161b22' : '#ffffff')
   })
+  ipcMain.on('app:confirm-close', () => {
+    if (closeTimer) clearTimeout(closeTimer)
+    closeTimer = undefined
+    closingConfirmed = true
+    win?.close()
+  })
 }
 
 function createWindow(): void {
+  closingConfirmed = false
   win = new BrowserWindow({
     width: 1500,
     height: 920,
@@ -337,10 +468,24 @@ function createWindow(): void {
     }
   })
   win.once('ready-to-show', () => win?.show())
-  win.on('closed', () => (win = null))
+  // Flush unsaved buffers in the renderer before closing the window (without breaking Cmd+R reload).
+  win.on('close', (e) => {
+    if (closingConfirmed || !win || win.webContents.isDestroyed()) return
+    e.preventDefault()
+    win.webContents.send('app:before-close')
+    closeTimer = setTimeout(() => {
+      closingConfirmed = true
+      win?.close()
+    }, 3000)
+  })
+  win.on('closed', () => {
+    if (closeTimer) clearTimeout(closeTimer)
+    closeTimer = undefined
+    win = null
+  })
   // Links in the document or logs open in the default browser, never inside the app.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/.test(url)) shell.openExternal(url)
+    if (/^(?:https?|mailto):/i.test(url)) shell.openExternal(url)
     return { action: 'deny' }
   })
   win.webContents.on('will-navigate', (e) => e.preventDefault())
@@ -372,23 +517,31 @@ function scheduleDebugCapture(): void {
       }
       const img = await win!.webContents.capturePage()
       await fs.writeFile(out, img.toPNG())
+      closingConfirmed = true
       app.quit()
     }, delay)
   })
 }
 
 app.on('open-file', (e, file) => {
-  // Folders dropped on the Dock icon or opened via `open -a Underleaf <dir>`.
+  // Folders or .tex files dropped on the Dock icon or opened via `open -a Underleaf <path>`.
   e.preventDefault()
-  if (win) {
-    openProject(file).then(() => win?.webContents.send('menu', 'reload-project'))
+  const root = resolveProjectRoot(file)
+  if (!root) return
+  if (!win || win.isDestroyed() || win.webContents.isLoading()) {
+    pendingOpen = root
   } else {
-    pendingOpen = file
+    openProject(root)
+      .then(() => {
+        if (win && !win.isDestroyed()) win.webContents.send('menu', 'reload-project')
+      })
+      .catch((err) => console.error('[open-file]', err))
   }
 })
 
 app.whenReady().then(() => {
   app.setName('Underleaf')
+  registerPdfProtocol()
   buildMenu()
   registerIpc()
   createWindow()

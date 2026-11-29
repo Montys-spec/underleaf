@@ -116,6 +116,7 @@ class UnderleafWorkspace extends Workspace {
 
 export class TexlabClient {
   private client: LSPClient | null = null
+  private gen = 0
   status: LspStatus = { available: false }
 
   constructor(
@@ -131,8 +132,15 @@ export class TexlabClient {
   }
 
   async start(opts: LspOptions): Promise<LspStatus> {
-    this.status = await api.lspStart(opts)
+    const gen = ++this.gen
+    this.client?.disconnect()
+    this.client = null
+
+    const status = await api.lspStart(opts)
+    if (gen !== this.gen) return { available: false }
+    this.status = status
     if (!this.status.available) return this.status
+
     const client = new LSPClient({
       rootUri: pathToUri(this.root),
       workspace: (c) => new UnderleafWorkspace(c),
@@ -153,21 +161,36 @@ export class TexlabClient {
     try {
       await client.initializing
     } catch (err) {
+      client.disconnect()
+      if (gen !== this.gen) return { available: false }
       this.status = { available: false, error: `texlab failed to start: ${String((err as Error)?.message ?? err)}` }
       return this.status
+    }
+    if (gen !== this.gen) {
+      client.disconnect()
+      return { available: false }
     }
     this.client = client
     return this.status
   }
 
-  /** Re-reads settings (e.g. after toggling style hints). texlab pulls them via workspace/configuration. */
+  /** Re-reads settings (e.g. after toggling style hints) without dropping open documents. */
   async reconfigure(opts: LspOptions): Promise<void> {
     if (!this.client) return
-    await api.lspStart(opts)
-    // Restarting is the simplest reliable way to apply new settings; reconnect the client.
-    this.client.disconnect()
-    this.client.connect(ipcTransport())
-    await this.client.initializing
+    await api.lspReconfigure(opts)
+  }
+
+  /** Flushes unsynced buffer changes and notifies texlab that a file was saved so chktex runs on latest edits. */
+  didSave(absPath: string): void {
+    if (!this.client) return
+    this.client.sync()
+    api.lspSend(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'textDocument/didSave',
+        params: { textDocument: { uri: pathToUri(absPath) } }
+      })
+    )
   }
 
   /** The editor extension that connects a file to texlab, or nothing for other file types. */
@@ -179,6 +202,7 @@ export class TexlabClient {
   }
 
   stop(): void {
+    this.gen++
     this.client?.disconnect()
     this.client = null
   }

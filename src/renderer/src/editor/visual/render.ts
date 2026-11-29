@@ -4,13 +4,24 @@ import { groupEnd } from '@shared/visualParse'
 
 const mathCache = new Map<string, string>()
 
+/** Deterministic compact cache key for a macro dictionary, computed once per parse. */
+export function macrosKeyFor(macros: Record<string, string>): string {
+  const keys = Object.keys(macros)
+  if (keys.length === 0) return ''
+  keys.sort()
+  let out = ''
+  for (const k of keys) out += `${k}=${macros[k]}\x1f`
+  return out
+}
+
 export function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
 }
 
 /** Renders TeX math to HTML with KaTeX; unknown commands show in red instead of failing. */
-export function renderMath(tex: string, display: boolean, macros: Record<string, string>): string {
-  const key = `${display ? 'D' : 'I'}|${tex}|${JSON.stringify(macros)}`
+export function renderMath(tex: string, display: boolean, macros: Record<string, string>, macrosKey?: string): string {
+  const mk = macrosKey ?? macrosKeyFor(macros)
+  const key = `${display ? 'D' : 'I'}|${tex}|${mk}`
   let html = mathCache.get(key)
   if (html === undefined) {
     try {
@@ -76,7 +87,8 @@ const INLINE_SYMBOLS: Record<string, string> = {
  * Turns a short piece of LaTeX (a caption, a table cell, a title) into HTML:
  * formatting commands become tags, math is rendered, other commands keep their text.
  */
-export function renderInline(tex: string, macros: Record<string, string>): string {
+export function renderInline(tex: string, macros: Record<string, string>, macrosKey?: string): string {
+  const mk = macrosKey ?? macrosKeyFor(macros)
   let out = ''
   let i = 0
   const n = tex.length
@@ -92,7 +104,7 @@ export function renderInline(tex: string, macros: Record<string, string>): strin
       const open = display ? 2 : 1
       const close = tex.indexOf(display ? '$$' : '$', i + open)
       if (close !== -1) {
-        out += renderMath(tex.slice(i + open, close), display, macros)
+        out += renderMath(tex.slice(i + open, close), display, macros, mk)
         i = close + open
         continue
       }
@@ -107,7 +119,7 @@ export function renderInline(tex: string, macros: Record<string, string>): strin
       if (next === '(') {
         const close = tex.indexOf('\\)', i + 2)
         if (close !== -1) {
-          out += renderMath(tex.slice(i + 2, close), false, macros)
+          out += renderMath(tex.slice(i + 2, close), false, macros, mk)
           i = close + 2
           continue
         }
@@ -129,7 +141,7 @@ export function renderInline(tex: string, macros: Record<string, string>): strin
       const arg = argEnd !== -1 ? tex.slice(j + 1, argEnd - 1) : null
       const base = name.replace(/\*$/, '')
       if (arg !== null && INLINE_TAGS[base]) {
-        out += INLINE_TAGS[base][0] + renderInline(arg, macros) + INLINE_TAGS[base][1]
+        out += INLINE_TAGS[base][0] + renderInline(arg, macros, mk) + INLINE_TAGS[base][1]
         i = argEnd
       } else if (arg !== null && /^(label|index|hspace|vspace|includegraphics|phantom)$/.test(base)) {
         i = argEnd
@@ -141,11 +153,11 @@ export function renderInline(tex: string, macros: Record<string, string>): strin
         i = argEnd
       } else if (arg !== null && base === 'href') {
         const textEnd = tex[argEnd] === '{' ? groupEnd(tex, argEnd) : -1
-        out += `<span class="cm-v-link">${renderInline(textEnd !== -1 ? tex.slice(argEnd + 1, textEnd - 1) : arg, macros)}</span>`
+        out += `<span class="cm-v-link">${renderInline(textEnd !== -1 ? tex.slice(argEnd + 1, textEnd - 1) : arg, macros, mk)}</span>`
         i = textEnd !== -1 ? textEnd : argEnd
       } else if (arg !== null) {
         // Unknown command with an argument: show its argument (e.g. \textcolor{red}{x} shows "red" then "x").
-        out += renderInline(arg, macros)
+        out += renderInline(arg, macros, mk)
         i = argEnd
       } else {
         out += INLINE_SYMBOLS[base] ?? ''

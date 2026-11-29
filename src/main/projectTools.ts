@@ -1,9 +1,17 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { parseBibEntries, findLabels } from '@shared/texScan'
-import type { FileNode, ProjectSymbols, SearchFileResult, SearchOptions, WordCount } from '@shared/types'
-import type { Project } from './project'
-import { runTool } from './tools'
+import { extractPreambleInfo, findLabels, findStructureEvents, parseBibEntries } from '../shared/texScan.ts'
+import type {
+  FileNode,
+  ProjectOutlineItem,
+  ProjectPreambleContext,
+  ProjectSymbols,
+  SearchFileResult,
+  SearchOptions,
+  WordCount
+} from '../shared/types.ts'
+import { atomicWriteFile, mapLimit, type Project } from './project.ts'
+import { runTool } from './tools.ts'
 
 const TEXT_EXT = /\.(tex|bib|sty|cls|txt|md|bst|bbx|cbx|ltx|dtx|ins|cfg|def|tikz)$/i
 const MAX_SEARCH_RESULTS = 2000
@@ -16,26 +24,67 @@ function allFiles(nodes: FileNode[], out: string[] = []): string[] {
   return out
 }
 
+/**
+ * Safely expands regex replacement strings (`$$`, `$&`, `$1`–`$99`) without corrupting
+ * literal dollar amounts like `$10` when fewer capture groups exist.
+ */
+export function expandReplacement(replacement: string, fullMatch: string, groups: (string | undefined)[]): string {
+  return replacement.replace(/\$(?:\$|&|(\d{1,2}))/g, (token, digits?: string) => {
+    if (token === '$$') return '$'
+    if (token === '$&') return fullMatch
+    if (digits !== undefined) {
+      const n = Number(digits)
+      if (n >= 1 && n <= groups.length) return groups[n - 1] ?? ''
+      // If a two-digit number exceeds group count (e.g. `$10` with 1 group), check single digit `$1` + `0`.
+      if (digits.length === 2) {
+        const d1 = Number(digits[0])
+        if (d1 >= 1 && d1 <= groups.length) return (groups[d1 - 1] ?? '') + digits[1]
+      }
+      return token
+    }
+    return token
+  })
+}
+
 export async function wordCount(project: Project): Promise<WordCount> {
   const main = project.resolve(project.settings.mainFile)
   const { stdout, stderr, code } = await runTool('texcount', ['-inc', '-utf8', '-brief', main], { cwd: path.dirname(main) })
-  if (code !== 0 && !stdout) throw new Error(stderr || 'texcount failed. It is part of MacTeX; make sure MacTeX is installed.')
-  const line = /^(\d+)\+(\d+)\+(\d+) \((\d+)\/(\d+)\/(\d+)\/(\d+)\) (File\(s\) total|File|Included file): (.*)$/
+  if (code !== 0 && !stdout.trim()) {
+    throw new Error(stderr || 'texcount failed. It is part of MacTeX; make sure MacTeX is installed.')
+  }
+  return parseTexcountOutput(stdout, project, path.dirname(main))
+}
+
+export function parseTexcountOutput(stdout: string, project: Pick<Project, 'relative'>, mainDir: string): WordCount {
+  const lineRe = /^(\d+)\+(\d+)\+(\d+)\s+\((\d+)\/(\d+)\/(\d+)\/(\d+)\)\s+(File\(s\) total|Sum count|File|Included file):\s*(.*)$/
   const files: WordCount['files'] = []
   let total: number[] | null = null
-  for (const l of stdout.split('\n')) {
-    const m = line.exec(l.trim())
+  let firstFileNums: number[] | null = null
+  for (const raw of stdout.split(/\r?\n/)) {
+    const m = lineRe.exec(raw.trim())
     if (!m) continue
     const nums = m.slice(1, 8).map(Number)
-    if (m[8] === 'File(s) total') total = nums
-    else files.push({ file: project.relative(path.resolve(path.dirname(main), m[9].trim())), words: nums[0] })
+    if (m[8] === 'File(s) total' || m[8] === 'Sum count') {
+      total = nums
+    } else {
+      if (!firstFileNums) firstFileNums = nums
+      const filePart = m[9].trim()
+      if (filePart) {
+        const rel = project.relative(path.resolve(mainDir, filePart))
+        files.push({ file: rel, words: nums[0] })
+      }
+    }
   }
   // A single file has no "total" line; its own line is the total.
-  if (!total) {
-    const m = line.exec(stdout.split('\n').find((l) => line.test(l.trim()))?.trim() ?? '')
-    total = m ? m.slice(1, 8).map(Number) : [0, 0, 0, 0, 0, 0, 0]
+  const finalTotal = total ?? firstFileNums ?? [0, 0, 0, 0, 0, 0, 0]
+  return {
+    words: finalTotal[0],
+    headers: finalTotal[1],
+    captions: finalTotal[2],
+    mathInline: finalTotal[5],
+    mathDisplay: finalTotal[6],
+    files
   }
-  return { words: total[0], headers: total[1], captions: total[2], mathInline: total[5], mathDisplay: total[6], files }
 }
 
 export function buildMatcher(opts: SearchOptions): RegExp {
@@ -44,18 +93,30 @@ export function buildMatcher(opts: SearchOptions): RegExp {
   return new RegExp(source, `gu${opts.caseSensitive ? '' : 'i'}`)
 }
 
-export async function searchProject(project: Project, opts: SearchOptions): Promise<SearchFileResult[]> {
+export async function searchProject(
+  project: Project,
+  opts: SearchOptions,
+  overrides?: Record<string, string>
+): Promise<SearchFileResult[]> {
   if (!opts.query) return []
+  const textFiles = allFiles(await project.readTree()).filter((f) => TEXT_EXT.test(f))
+  const contents = await mapLimit(textFiles, 16, async (file) => {
+    if (overrides && Object.prototype.hasOwnProperty.call(overrides, file)) {
+      return { file, text: overrides[file] }
+    }
+    const text = await fs.readFile(project.resolve(file), 'utf8').catch(() => null)
+    return { file, text }
+  })
+
   const re = buildMatcher(opts)
   const results: SearchFileResult[] = []
   let total = 0
-  for (const file of allFiles(await project.readTree())) {
-    if (!TEXT_EXT.test(file)) continue
-    const text = await fs.readFile(project.resolve(file), 'utf8').catch(() => null)
+  for (const { file, text } of contents) {
     if (text === null) continue
     const matches: SearchFileResult['matches'] = []
     const lines = text.split('\n')
-    lines.forEach((lineText, i) => {
+    for (let i = 0; i < lines.length && total < MAX_SEARCH_RESULTS; i++) {
+      const lineText = lines[i]
       re.lastIndex = 0
       let m: RegExpExecArray | null
       while ((m = re.exec(lineText)) && total < MAX_SEARCH_RESULTS) {
@@ -63,42 +124,55 @@ export async function searchProject(project: Project, opts: SearchOptions): Prom
           re.lastIndex++
           continue
         }
-        // Keep previews short but show some context before the match.
         const previewOffset = Math.max(0, m.index - 40)
-        matches.push({ line: i + 1, column: m.index, length: m[0].length, preview: lineText.slice(previewOffset, previewOffset + 160), previewOffset })
+        matches.push({
+          line: i + 1,
+          column: m.index,
+          length: m[0].length,
+          preview: lineText.slice(previewOffset, previewOffset + 160),
+          previewOffset
+        })
         total++
       }
-    })
+    }
     if (matches.length) results.push({ file, matches })
     if (total >= MAX_SEARCH_RESULTS) break
   }
   return results
 }
 
-export async function replaceInProject(project: Project, opts: SearchOptions, replacement: string): Promise<{ files: string[]; replacements: number }> {
+export async function replaceInProject(
+  project: Project,
+  opts: SearchOptions,
+  replacement: string
+): Promise<{ files: string[]; replacements: number }> {
   const re = buildMatcher(opts)
+  const textFiles = allFiles(await project.readTree()).filter((f) => TEXT_EXT.test(f))
   const changed: string[] = []
   let replacements = 0
-  for (const file of allFiles(await project.readTree())) {
-    if (!TEXT_EXT.test(file)) continue
+
+  await mapLimit(textFiles, 12, async (file) => {
     const full = project.resolve(file)
     const text = await fs.readFile(full, 'utf8').catch(() => null)
-    if (text === null) continue
+    if (text === null) return
     let count = 0
-    const next = text.replace(re, (...args) => {
+    const fileRe = new RegExp(re.source, re.flags)
+    const next = text.replace(fileRe, (...args) => {
       count++
-      // With regex search, `$1` etc. in the replacement refer to capture groups.
       if (!opts.regex) return replacement
-      const groups = args.slice(1, -2) as string[]
-      return replacement.replace(/\$(\d)/g, (_, n) => groups[Number(n) - 1] ?? '')
+      const fullMatch = args[0] as string
+      const groups = args.slice(1, -2) as (string | undefined)[]
+      return expandReplacement(replacement, fullMatch, groups)
     })
     if (count > 0) {
       project.markOwnWrite(file)
-      await fs.writeFile(full, next, 'utf8')
+      await atomicWriteFile(full, next)
       changed.push(file)
       replacements += count
     }
-  }
+  })
+
+  changed.sort()
   return { files: changed, replacements }
 }
 
@@ -106,14 +180,128 @@ export async function replaceInProject(project: Project, opts: SearchOptions, re
 export async function projectSymbols(project: Project): Promise<ProjectSymbols> {
   const files = allFiles(await project.readTree())
   const symbols: ProjectSymbols = { labels: [], citations: [], files }
-  for (const file of files) {
+  const scanFiles = files.filter((f) => f.endsWith('.tex') || f.endsWith('.bib'))
+  const scanned = await mapLimit(scanFiles, 16, async (file) => {
+    const text = await fs.readFile(project.resolve(file), 'utf8').catch(() => '')
     if (file.endsWith('.tex')) {
-      const text = await fs.readFile(project.resolve(file), 'utf8').catch(() => '')
-      symbols.labels.push(...findLabels(text).map((l) => ({ ...l, file })))
-    } else if (file.endsWith('.bib')) {
-      const text = await fs.readFile(project.resolve(file), 'utf8').catch(() => '')
-      symbols.citations.push(...parseBibEntries(text))
+      return { labels: findLabels(text).map((l) => ({ ...l, file })), citations: [] }
     }
+    return { labels: [], citations: parseBibEntries(text) }
+  })
+  for (const s of scanned) {
+    symbols.labels.push(...s.labels)
+    symbols.citations.push(...s.citations)
   }
   return symbols
+}
+
+/** Resolves a TeX `\input`/`\include`/`\subfile` target relative to a base directory. */
+async function resolveTexTarget(project: Project, baseDirAbs: string, target: string): Promise<string | null> {
+  const cleaned = target.trim().replace(/^["']|["']$/g, '')
+  if (!cleaned) return null
+  const candidates = /\.[A-Za-z0-9]+$/.test(cleaned) ? [cleaned] : [`${cleaned}.tex`, cleaned, `${cleaned}.sty`]
+  for (const cand of candidates) {
+    const abs = path.resolve(baseDirAbs, cand)
+    const rel = project.relative(abs)
+    if (rel.startsWith('..') || path.isAbsolute(rel)) continue
+    try {
+      const verified = project.resolve(rel)
+      const stat = await fs.stat(verified)
+      if (stat.isFile()) return rel
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null
+}
+
+/**
+ * Scans the entire thesis outline by following `\input`, `\include`, and `\subfile`
+ * from `project.settings.mainFile` with cycle protection.
+ */
+export async function projectOutline(project: Project): Promise<ProjectOutlineItem[]> {
+  const mainFile = project.settings.mainFile
+  const mainDirAbs = path.dirname(project.resolve(mainFile))
+  const items: ProjectOutlineItem[] = []
+  const activeStack = new Set<string>()
+  const visitedCount = new Map<string, number>()
+
+  const walk = async (rel: string, currentDirAbs: string, depth: number): Promise<void> => {
+    if (depth > 16 || activeStack.has(rel) || (visitedCount.get(rel) ?? 0) > 4) return
+    let text: string
+    try {
+      text = await fs.readFile(project.resolve(rel), 'utf8')
+    } catch {
+      return
+    }
+    activeStack.add(rel)
+    visitedCount.set(rel, (visitedCount.get(rel) ?? 0) + 1)
+    for (const ev of findStructureEvents(text)) {
+      if (ev.kind === 'section') {
+        items.push({ level: ev.level, title: ev.title, line: ev.line, file: rel })
+      } else {
+        // TeX resolves \input/\include relative to mainDir, while \subfile resolves relative to the calling file's dir.
+        const searchDir = ev.cmd === 'subfile' ? currentDirAbs : mainDirAbs
+        const resolved =
+          (await resolveTexTarget(project, searchDir, ev.target)) ??
+          (searchDir !== currentDirAbs ? await resolveTexTarget(project, currentDirAbs, ev.target) : null)
+        if (resolved) {
+          await walk(resolved, path.dirname(project.resolve(resolved)), depth + 1)
+        }
+      }
+    }
+    activeStack.delete(rel)
+  }
+
+  await walk(mainFile, mainDirAbs, 0)
+  return items
+}
+
+/**
+ * Collects project-wide preamble context (`\newcommand`, `\DeclareMathOperator`,
+ * `\graphicspath`, `babel`/`polyglossia` language, `fontspec`) from `mainFile`
+ * and any `\input`ted preamble files.
+ */
+export async function projectPreambleContext(project: Project): Promise<ProjectPreambleContext> {
+  const mainFile = project.settings.mainFile
+  const mainDirAbs = path.dirname(project.resolve(mainFile))
+  const macros: Record<string, string> = {}
+  const graphicsPaths: string[] = []
+  const seenGraphics = new Set<string>()
+  let language: string | null = null
+  let needsUnicodeEngine = false
+  const visited = new Set<string>()
+  const files: string[] = []
+
+  const walk = async (rel: string, depth: number): Promise<void> => {
+    if (depth > 10 || visited.has(rel)) return
+    let text: string
+    try {
+      text = await fs.readFile(project.resolve(rel), 'utf8')
+    } catch {
+      return
+    }
+    visited.add(rel)
+    files.push(rel)
+    const slice = extractPreambleInfo(text)
+    Object.assign(macros, slice.macros)
+    for (const gp of slice.graphicsPaths) {
+      if (!seenGraphics.has(gp)) {
+        seenGraphics.add(gp)
+        graphicsPaths.push(gp)
+      }
+    }
+    if (slice.language) language = slice.language
+    if (slice.needsUnicodeEngine) needsUnicodeEngine = true
+
+    for (const inp of slice.inputs) {
+      const resolved =
+        (await resolveTexTarget(project, mainDirAbs, inp)) ??
+        (await resolveTexTarget(project, path.dirname(project.resolve(rel)), inp))
+      if (resolved) await walk(resolved, depth + 1)
+    }
+  }
+
+  await walk(mainFile, 0)
+  return { macros, graphicsPaths, language, needsUnicodeEngine, files }
 }

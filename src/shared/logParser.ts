@@ -7,10 +7,12 @@ export interface ParseOptions {
   mainDir: string
 }
 
-// Files that TeX opens appear as `(path` in the log and close with `)`.
+// Files that TeX opens appear as `(path` or `("path with spaces"` in the log and close with `)`.
+const QUOTED_FILE_OPEN = /^"([^"\n()]+)"/
 const FILE_OPEN = /^(?:\.{1,2}\/|\/)?[^\s()"]*\.[A-Za-z0-9]{1,8}/
-const FILE_LINE_ERROR = /^((?:\.{1,2}\/|\/)?[^:\s][^:]*\.[A-Za-z0-9]+):(\d+): (.*)$/
-const WARNING = /^(?:LaTeX|Package [^\s]+|Class [^\s]+|pdfTeX|LaTeX Font) Warning: (.*)$/
+const FILE_LINE_ERROR = /^(?:"([^"\n]+\.[A-Za-z0-9]+)"|((?:\.{1,2}\/|\/)?[^:\n]*\.[A-Za-z0-9]+)):(\d+): (.*)$/
+const WARNING = /^(?:LaTeX|Package [^\s]+|Class [^\s]+|pdfTeX|LuaTeX|XeTeX|xdvipdfmx|dvipdfmx|LaTeX Font) Warning: (.*)$/i
+const XDVIPDFMX_LINE = /^xdvipdfmx:(warning|fatal):\s*(.*)$/i
 const BAD_BOX = /^((?:Over|Under)full \\[hv]box .*?)(?: in paragraph| in alignment| detected| has occurred while \\output is active)?(?: at lines? (\d+)(?:--\d+)?)?$/
 const INPUT_LINE = /on input line (\d+)/
 const CONTEXT_LINE = /^l\.(\d+) ?(.*)$/
@@ -40,17 +42,20 @@ export function parseLatexLog(log: string, opts: ParseOptions): LogEntry[] {
     const line = lines[i]
 
     const fle = FILE_LINE_ERROR.exec(line)
-    if (fle && looksLikeTexSource(fle[1])) {
-      const { context, line: ctxLine, consumed } = readErrorContext(lines, i + 1)
-      entries.push({
-        level: 'error',
-        message: cleanMessage(fle[3]),
-        file: toProjectPath(fle[1], opts) ?? currentFile(),
-        line: Number(fle[2]) || ctxLine,
-        context
-      })
-      i += 1 + consumed
-      continue
+    if (fle) {
+      const rawPath = (fle[1] ?? fle[2]).trim()
+      if (looksLikeTexSource(rawPath)) {
+        const { context, line: ctxLine, consumed } = readErrorContext(lines, i + 1)
+        entries.push({
+          level: 'error',
+          message: cleanMessage(fle[4]),
+          file: toProjectPath(rawPath, opts) ?? currentFile(),
+          line: Number(fle[3]) || ctxLine,
+          context
+        })
+        i += 1 + consumed
+        continue
+      }
     }
 
     if (line.startsWith('! ')) {
@@ -63,6 +68,17 @@ export function parseLatexLog(log: string, opts: ParseOptions): LogEntry[] {
         context
       })
       i += 1 + consumed
+      continue
+    }
+
+    const xdv = XDVIPDFMX_LINE.exec(line)
+    if (xdv) {
+      entries.push({
+        level: xdv[1].toLowerCase() === 'fatal' ? 'error' : 'warning',
+        message: cleanMessage(`xdvipdfmx: ${xdv[2]}`),
+        file: currentFile()
+      })
+      i++
       continue
     }
 
@@ -105,24 +121,58 @@ export function parseLatexLog(log: string, opts: ParseOptions): LogEntry[] {
   return dedupe(entries)
 }
 
-/** Surface problems that never reach the TeX log: missing files, BibTeX and Biber messages. */
-export function latexmkEntries(output: string): LogEntry[] {
+/** Surface problems that never reach the TeX log: missing files, BibTeX, Biber and xdvipdfmx messages. */
+export function latexmkEntries(output: string, opts?: ParseOptions): LogEntry[] {
   const entries: LogEntry[] = []
-  for (const raw of output.split('\n')) {
+  const resolveFile = (p: string | undefined): string | undefined => {
+    if (!p) return undefined
+    const cleaned = p.trim().replace(/^['"]|['"]$/g, '')
+    if (!opts) return cleaned
+    return toProjectPath(cleaned, opts) ?? (cleaned.includes('/') ? undefined : cleaned)
+  }
+
+  for (const raw of output.split(/\r?\n/)) {
     const line = raw.trim()
     let m: RegExpExecArray | null
     if ((m = /^Latexmk: (.*(?:[Mm]issing input file|[Cc]ould not find|not found|gave an error|[Ff]ailure).*)$/.exec(line))) {
       entries.push({ level: 'error', message: m[1] })
     } else if ((m = /^(?:I couldn't open .*|I found no .*)$/.exec(line))) {
       entries.push({ level: 'error', message: `BibTeX: ${m[0]}` })
+    } else if ((m = /^(.*?)---line (\d+) of file (.+)$/.exec(line))) {
+      const msg = m[1].trim() || 'Syntax error'
+      entries.push({
+        level: 'error',
+        message: `BibTeX: ${msg}`,
+        file: resolveFile(m[3]),
+        line: Number(m[2])
+      })
     } else if ((m = /^Warning--(.*)$/.exec(line))) {
       entries.push({ level: 'warning', message: `BibTeX: ${m[1]}` })
-    } else if ((m = /^(?:INFO|WARN|ERROR) - (.*)$/.exec(line)) && !line.startsWith('INFO')) {
-      entries.push({ level: line.startsWith('ERROR') ? 'error' : 'warning', message: `Biber: ${m[1]}` })
+    } else if ((m = /^(WARN|ERROR) - (.*)$/.exec(line))) {
+      const level = m[1] === 'ERROR' ? 'error' : 'warning'
+      const body = m[2]
+      let file: string | undefined
+      let lineNum: number | undefined
+      // Biber reports e.g. `BibTeX subsystem: /tmp/.../refs.bib_1234.utf8, line 42, warning: ...`
+      const bibSub = /BibTeX subsystem:\s*([^,\n]+),\s*line\s*(\d+)/i.exec(body)
+      if (bibSub) {
+        const rawBib = bibSub[1].trim().replace(/_\d+\.utf8$/, '')
+        const baseName = rawBib.split('/').pop() ?? rawBib
+        file = resolveFile(rawBib) ?? resolveFile(baseName)
+        lineNum = Number(bibSub[2])
+      } else {
+        const fileLine = /['"]([^'"]+\.bib)['"][^\n]*?\bline\s+(\d+)/i.exec(body)
+        if (fileLine) {
+          file = resolveFile(fileLine[1])
+          lineNum = Number(fileLine[2])
+        }
+      }
+      entries.push({ level, message: `Biber: ${body}`, file, line: lineNum })
+    } else if ((m = XDVIPDFMX_LINE.exec(line))) {
+      entries.push({ level: m[1].toLowerCase() === 'fatal' ? 'error' : 'warning', message: `xdvipdfmx: ${m[2]}` })
     }
   }
-  const seen = new Set<string>()
-  return entries.filter((e) => !seen.has(e.message) && (seen.add(e.message), true))
+  return dedupe(entries)
 }
 
 function readErrorContext(lines: string[], start: number): { context?: string; line?: number; consumed: number } {
@@ -143,25 +193,34 @@ function readErrorContext(lines: string[], start: number): { context?: string; l
   return { context: collected.join('\n').trim() || undefined, consumed: 0 }
 }
 
+const KNOWN_OPEN_EXT = /\.(tex|sty|cls|cfg|def|clo|fd|aux|bbl|toc|ltx|ldf|out|lof|lot|nav|snm|bib|code\.tex|tikz)$/i
+
 function scanParens(line: string, stack: StackEntry[], opts: ParseOptions): void {
   for (let c = 0; c < line.length; c++) {
     const ch = line[c]
     if (ch === '(') {
-      const m = FILE_OPEN.exec(line.slice(c + 1))
-      if (m && (m[0].includes('/') || /\.(tex|sty|cls|cfg|def|clo|fd|aux|bbl|toc|ltx|ldf|out|lof|lot|nav|snm|bib|code\.tex)$/.test(m[0]))) {
+      const rest = line.slice(c + 1)
+      const q = QUOTED_FILE_OPEN.exec(rest)
+      if (q && (q[1].includes('/') || KNOWN_OPEN_EXT.test(q[1]))) {
+        stack.push(toProjectPath(q[1], opts) ?? null)
+        c += q[0].length
+        continue
+      }
+      const m = FILE_OPEN.exec(rest)
+      if (m && (m[0].includes('/') || KNOWN_OPEN_EXT.test(m[0]))) {
         stack.push(toProjectPath(m[0], opts) ?? null)
         c += m[0].length
       } else {
         stack.push(undefined)
       }
     } else if (ch === ')') {
-      stack.pop()
+      if (stack.length > 0) stack.pop()
     }
   }
 }
 
 function looksLikeTexSource(p: string): boolean {
-  return /\.(tex|sty|cls|bib|ltx|dtx|bbl|aux|def|cfg)$/i.test(p)
+  return /\.(tex|sty|cls|bib|ltx|dtx|bbl|aux|def|cfg|tikz)$/i.test(p)
 }
 
 /** Converts a path seen in the log to a project-relative path, or undefined if it is outside. */

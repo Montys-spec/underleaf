@@ -47,12 +47,14 @@ function envSnippet(env: string): Completion {
   return snippetCompletion(body, { label: `\\begin{${env}}`, type: 'class', detail: ENV_SNIPPETS[env] ? 'template' : 'environment', boost: env in ENV_SNIPPETS ? 2 : 0 })
 }
 
+const envSnippetOptions: Completion[] = ENVIRONMENTS.map(envSnippet)
+
 /** `\begin{...}` skeletons, including figure and table templates. Used with or without texlab. */
 export const snippetSource: CompletionSource = (ctx) => {
   // Fuzzy matching lets `\fig` find `\begin{figure}` as well as `\beg` finding all of them.
   const word = ctx.matchBefore(/\\[A-Za-z]*/)
   if (!word || (word.text.length < 3 && !ctx.explicit)) return null
-  return { from: word.from, options: ENVIRONMENTS.map(envSnippet), validFor: /^\\[A-Za-z]*$/ }
+  return { from: word.from, options: envSnippetOptions, validFor: /^\\[A-Za-z]*$/ }
 }
 
 const commandOptions: Completion[] = COMMANDS.map((c) => {

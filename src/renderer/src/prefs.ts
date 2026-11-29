@@ -16,9 +16,21 @@ export interface Prefs {
   editorMode: 'code' | 'visual'
   /** Copy each clean build's PDF next to its .tex file. */
   savePdf: boolean
+  /** Invert PDF page colours for comfortable reading in dark mode. */
+  pdfDarkMode: boolean
 }
 
-const DEFAULTS: Prefs = { theme: 'system', fontSize: 13.5, autoCompile: true, spellCheck: true, spellLanguage: 'auto', styleHints: false, editorMode: 'code', savePdf: true }
+const DEFAULTS: Prefs = {
+  theme: 'system',
+  fontSize: 13.5,
+  autoCompile: true,
+  spellCheck: true,
+  spellLanguage: 'auto',
+  styleHints: false,
+  editorMode: 'code',
+  savePdf: true,
+  pdfDarkMode: false
+}
 
 let current: Prefs = { ...DEFAULTS, ...load<Partial<Prefs>>('prefs', {}) }
 const listeners = new Set<() => void>()

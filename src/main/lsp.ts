@@ -14,16 +14,18 @@ export class TexlabBridge {
   private buffer = Buffer.alloc(0)
   private options: LspOptions = { chktex: false }
   private root = ''
+  private auxDir = ''
 
   constructor(
     private bundledDir: string | undefined,
     private toRenderer: (message: string) => void
   ) {}
 
-  async start(root: string, options: LspOptions): Promise<LspStatus> {
+  async start(root: string, options: LspOptions, auxDir?: string): Promise<LspStatus> {
     this.stop()
     this.root = root
     this.options = options
+    this.auxDir = auxDir ?? path.join(root, META_DIR, 'build')
     const exe = findExecutable('texlab', this.bundledDir)
     if (!exe) return { available: false, error: 'texlab is not installed. Install it with: brew install texlab' }
     const version = (await runTool(exe, ['--version'], { cwd: root, timeout: 5000 })).stdout.trim().replace(/^texlab\s*/, '')
@@ -42,6 +44,23 @@ export class TexlabBridge {
       if (this.child === child) this.child = undefined
     })
     return { available: true, version }
+  }
+
+  /** Applies new options in-place via workspace/didChangeConfiguration so open docs stay synced. */
+  reconfigure(options: LspOptions, auxDir?: string): void {
+    this.options = options
+    if (auxDir) this.auxDir = auxDir
+    if (!this.child?.stdin?.writable) return
+    this.writeRaw(this.child, {
+      jsonrpc: '2.0',
+      method: 'workspace/didChangeConfiguration',
+      params: { settings: { texlab: this.settings() } }
+    })
+  }
+
+  updateAuxDir(auxDir: string): void {
+    if (this.auxDir === auxDir) return
+    this.reconfigure(this.options, auxDir)
   }
 
   send(message: string): void {
@@ -121,9 +140,9 @@ export class TexlabBridge {
       build: {
         // texlab reads .aux files from here to show label numbers; its log parsing is
         // pointed at a folder without logs, since Underleaf reports compile errors itself.
-        auxDirectory: path.join(this.root, META_DIR, 'build'),
+        auxDirectory: this.auxDir || path.join(this.root, META_DIR, 'build'),
         logDirectory: path.join(this.root, META_DIR, 'no-logs'),
-        pdfDirectory: path.join(this.root, META_DIR, 'build'),
+        pdfDirectory: this.auxDir || path.join(this.root, META_DIR, 'build'),
         onSave: false,
         forwardSearchAfter: false
       },

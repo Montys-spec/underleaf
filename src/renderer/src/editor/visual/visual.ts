@@ -1,7 +1,7 @@
 import { type EditorState, type Extension, type Range, RangeSet, StateEffect, StateField } from '@codemirror/state'
 import { Decoration, type DecorationSet, EditorView } from '@codemirror/view'
 import { parseVisual, type VisualDoc, type VNode } from '@shared/visualParse'
-import { renderInline } from './render'
+import { macrosKeyFor, renderInline } from './render'
 import {
   BulletWidget,
   ChipWidget,
@@ -27,10 +27,14 @@ import {
  */
 
 const togglePreamble = StateEffect.define<boolean>()
+export const refreshVisualMacros = StateEffect.define<null>()
 
 interface VisualState {
   parse: VisualDoc
+  macros: Record<string, string>
+  macrosKey: string
   preambleOpen: boolean
+  touchedSig: string
   decorations: DecorationSet
   atomic: RangeSet<Decoration>
 }
@@ -39,8 +43,8 @@ const hidden = Decoration.replace({})
 const ENV_PLAIN = new Set(['document', 'center', 'flushleft', 'flushright', 'minipage', 'multicols', 'small', 'footnotesize', 'adjustbox', 'landscape'])
 const ENV_HEADINGS = new Set(['abstract'])
 
-function bulletFor(node: Extract<VNode, { kind: 'item' }>, macros: Record<string, string>): { html: string; custom: boolean } {
-  if (node.label !== undefined) return { html: renderInline(node.label, macros) || '•', custom: true }
+function bulletFor(node: Extract<VNode, { kind: 'item' }>, macros: Record<string, string>, macrosKey: string): { html: string; custom: boolean } {
+  if (node.label !== undefined) return { html: renderInline(node.label, macros, macrosKey) || '•', custom: true }
   // LaTeX numbers nested enumerate levels 1., (a), i., A. and bullets itemize levels •, –, ∗, ·.
   const level = Math.min(node.level - 1, 3)
   if (node.list === 'enumerate') {
@@ -57,14 +61,58 @@ function roman(n: number): string {
   return out
 }
 
-function build(state: EditorState, parse: VisualDoc, preambleOpen: boolean, images: ImageSource): Pick<VisualState, 'decorations' | 'atomic'> {
+/**
+ * Computes a compact signature of which visual nodes (or their lines, for line-scoped nodes)
+ * are currently touched by the selection. If unchanged across cursor moves, `build()` can be skipped.
+ */
+function touchedSignature(state: EditorState, parse: VisualDoc, preambleOpen: boolean): string {
+  const doc = state.doc
+  const sel = state.selection.ranges
+  let sig = ''
+  let skipUntil = 0
+  if (parse.preamble) {
+    const inPreamble = sel.some((r) => r.to > 0 && r.from <= parse.preamble!.to)
+    sig += inPreamble ? 'P1:' : 'P0:'
+    if (!preambleOpen && !inPreamble) {
+      skipUntil = doc.lineAt(parse.preamble.to).to
+    }
+  }
+  const selLineRanges = sel.map((r) => ({
+    from: doc.lineAt(r.from).from,
+    to: doc.lineAt(r.to).to
+  }))
+  const nodes = parse.nodes
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i]
+    if (n.from < skipUntil) continue
+    if (n.kind === 'begin' || n.kind === 'end' || n.kind === 'comment') {
+      if (selLineRanges.some((lr) => lr.from <= n.to && lr.to >= n.from)) {
+        sig += `${i},`
+      }
+    } else if (n.kind === 'layout') {
+      if (selLineRanges.some((lr) => lr.from <= n.to && lr.to >= n.from)) sig += `${i}L,`
+      if (sel.some((r) => r.from <= n.to && r.to >= n.from)) sig += `${i}N,`
+    } else if (sel.some((r) => r.from <= n.to && r.to >= n.from)) {
+      sig += `${i},`
+    }
+  }
+  return sig
+}
+
+function build(
+  state: EditorState,
+  parse: VisualDoc,
+  macros: Record<string, string>,
+  macrosKey: string,
+  preambleOpen: boolean,
+  images: ImageSource
+): Pick<VisualState, 'decorations' | 'atomic'> {
   const doc = state.doc
   const text = (from: number, to: number) => doc.sliceString(from, to)
   const ranges: Range<Decoration>[] = []
   const atomic: Range<Decoration>[] = []
   const sel = state.selection.ranges
   const touched = (from: number, to: number) => sel.some((r) => r.from <= to && r.to >= from)
-  const macros = parse.macros
 
   const replace = (from: number, to: number, deco: Decoration = hidden) => {
     if (to <= from && !(deco.spec.widget && to === from)) return
@@ -113,7 +161,9 @@ function build(state: EditorState, parse: VisualDoc, preambleOpen: boolean, imag
   for (const node of parse.nodes) {
     if (node.from < skipUntil || (node.kind !== 'layout' && node.kind !== 'comment')) continue
     const ln = doc.lineAt(node.from).number
-    quiet.set(ln, [...(quiet.get(ln) ?? []), node])
+    const arr = quiet.get(ln)
+    if (arr) arr.push(node)
+    else quiet.set(ln, [node])
   }
   const gapLines = new Set<number>()
   for (const [ln, onLine] of quiet) {
@@ -128,8 +178,10 @@ function build(state: EditorState, parse: VisualDoc, preambleOpen: boolean, imag
 
   // Environments that are not lists or floats get a label and a left rule on their lines.
   const envStack: { name: string; line: number }[] = []
+  const nodes = parse.nodes
 
-  for (const node of parse.nodes) {
+  for (let idx = 0; idx < nodes.length; idx++) {
+    const node = nodes[idx]
     if (node.from < skipUntil) continue
     const isTouched = touched(node.from, node.to)
 
@@ -185,7 +237,7 @@ function build(state: EditorState, parse: VisualDoc, preambleOpen: boolean, imag
         break
       case 'math': {
         if (!isTouched) {
-          const widget = new MathWidget(node.tex, node.display, macros, node.from)
+          const widget = new MathWidget(node.tex, node.display, macros, macrosKey, node.from)
           if (node.display) block(node.from, node.to, widget)
           else replace(node.from, node.to, Decoration.replace({ widget }))
           skipUntil = Math.max(skipUntil, node.to)
@@ -194,7 +246,7 @@ function build(state: EditorState, parse: VisualDoc, preambleOpen: boolean, imag
           if (node.display) {
             // While editing display math, show the rendered result underneath.
             const end = doc.lineAt(node.to).to
-            ranges.push(Decoration.widget({ widget: new MathWidget(node.tex, true, macros, node.from, true), block: true, side: 1 }).range(end))
+            ranges.push(Decoration.widget({ widget: new MathWidget(node.tex, true, macros, macrosKey, node.from, true), block: true, side: 1 }).range(end))
           }
         }
         break
@@ -204,28 +256,38 @@ function build(state: EditorState, parse: VisualDoc, preambleOpen: boolean, imag
         break
       case 'table':
         if (!isTouched) {
-          block(node.from, node.to, new TableWidget(node.rows, macros, node.from))
+          block(node.from, node.to, new TableWidget(node.rows, macros, macrosKey, node.from))
           skipUntil = Math.max(skipUntil, node.to)
         }
         break
       case 'float': {
         if (isTouched) break
-        const inner = parse.nodes.filter((n) => n.from >= node.bodyFrom && n.to <= node.bodyTo)
-        const caption = inner.find((n) => n.kind === 'caption') as Extract<VNode, { kind: 'caption' }> | undefined
-        const label = inner.find((n) => n.kind === 'label') as Extract<VNode, { kind: 'label' }> | undefined
+        // Nodes are emitted in source order, so scan only forward within [bodyFrom, bodyTo].
+        let caption: Extract<VNode, { kind: 'caption' }> | undefined
+        let label: Extract<VNode, { kind: 'label' }> | undefined
+        const graphics: { path: string; options: string }[] = []
+        const tables: FloatContent['tables'] = []
+        for (let j = idx + 1; j < nodes.length && nodes[j].from <= node.bodyTo; j++) {
+          const inner = nodes[j]
+          if (inner.from < node.bodyFrom || inner.to > node.bodyTo) continue
+          if (inner.kind === 'caption' && !caption) caption = inner
+          else if (inner.kind === 'label' && !label) label = inner
+          else if (inner.kind === 'graphic') graphics.push({ path: inner.path, options: inner.options })
+          else if (inner.kind === 'table') tables.push(inner.rows)
+        }
         const content: FloatContent = {
           kind: node.name.startsWith('table') ? 'table' : 'figure',
-          graphics: inner.filter((n) => n.kind === 'graphic').map((n) => ({ path: (n as { path: string }).path, options: (n as { options: string }).options })),
-          tables: inner.filter((n) => n.kind === 'table').map((n) => (n as Extract<VNode, { kind: 'table' }>).rows),
+          graphics,
+          tables,
           caption: caption ? text(caption.contentFrom, caption.contentTo) : null,
           label: label?.name ?? null
         }
-        block(node.from, node.to, new FloatWidget(content, macros, images, node.from))
+        block(node.from, node.to, new FloatWidget(content, macros, macrosKey, images, node.from))
         skipUntil = Math.max(skipUntil, node.to)
         break
       }
       case 'item': {
-        const bullet = bulletFor(node, macros)
+        const bullet = bulletFor(node, macros, macrosKey)
         lineClass(node.from, 'cm-v-li', `--v-depth: ${node.depth}`)
         if (!isTouched) replace(node.from, node.to, Decoration.replace({ widget: new BulletWidget(bullet.html, bullet.custom) }))
         break
@@ -238,7 +300,9 @@ function build(state: EditorState, parse: VisualDoc, preambleOpen: boolean, imag
         if (node.kind === 'end' && !node.list && envStack.length && envStack[envStack.length - 1].name === node.name) {
           const open = envStack.pop()!
           // Mark the environment's body with a rule so it reads as one block.
-          for (let l = open.line + 1; l < line.number; l++) ranges.push(Decoration.line({ class: `cm-v-env-body ${ENV_HEADINGS.has(node.name) ? 'cm-v-env-abstract' : ''}` }).range(doc.line(l).from))
+          for (let l = open.line + 1; l < line.number; l++) {
+            ranges.push(Decoration.line({ class: `cm-v-env-body ${ENV_HEADINGS.has(node.name) ? 'cm-v-env-abstract' : ''}` }).range(doc.line(l).from))
+          }
         }
         if (onLine) {
           ranges.push(Decoration.mark({ class: 'cm-v-env-source' }).range(node.from, node.to))
@@ -246,7 +310,7 @@ function build(state: EditorState, parse: VisualDoc, preambleOpen: boolean, imag
         }
         const alone = wholeLines(node.from, node.to)
         if (node.kind === 'begin' && !node.list && !ENV_PLAIN.has(node.name)) {
-          const widget = new EnvWidget(node.name, node.title, macros, node.from)
+          const widget = new EnvWidget(node.name, node.title, macros, macrosKey, node.from)
           if (alone) replace(line.from, line.to, Decoration.replace({ widget, block: true }))
           else replace(node.from, node.to, Decoration.replace({ widget }))
         } else if (alone) {
@@ -287,7 +351,7 @@ function build(state: EditorState, parse: VisualDoc, preambleOpen: boolean, imag
         break
       }
       case 'maketitle':
-        if (!isTouched) block(node.from, node.to, new TitleWidget(parse.title, parse.author, parse.date, macros, node.from))
+        if (!isTouched) block(node.from, node.to, new TitleWidget(parse.title, parse.author, parse.date, macros, macrosKey, node.from))
         break
     }
   }
@@ -296,25 +360,54 @@ function build(state: EditorState, parse: VisualDoc, preambleOpen: boolean, imag
 }
 
 let imageSource: ImageSource = { load: async () => null }
+let projectMacrosGetter: () => Record<string, string> = () => ({})
+
+function mergeMacros(parse: VisualDoc): { macros: Record<string, string>; macrosKey: string } {
+  const proj = projectMacrosGetter()
+  const macros = Object.keys(proj).length ? { ...proj, ...parse.macros } : parse.macros
+  return { macros, macrosKey: macrosKeyFor(macros) }
+}
 
 const visualField = StateField.define<VisualState>({
   create(state) {
     const parse = parseVisual(state.doc.toString())
-    return { parse, preambleOpen: false, ...build(state, parse, false, imageSource) }
+    const { macros, macrosKey } = mergeMacros(parse)
+    const touchedSig = touchedSignature(state, parse, false)
+    return { parse, macros, macrosKey, preambleOpen: false, touchedSig, ...build(state, parse, macros, macrosKey, false, imageSource) }
   },
   update(value, tr) {
-    let { parse, preambleOpen } = value
+    let { parse, macros, macrosKey, preambleOpen } = value
     const toggled = tr.effects.find((e) => e.is(togglePreamble))
+    const macrosRefreshed = tr.effects.some((e) => e.is(refreshVisualMacros))
     if (toggled) preambleOpen = toggled.value
-    if (tr.docChanged) parse = parseVisual(tr.state.doc.toString())
-    if (!tr.docChanged && !tr.selection && !toggled) return value
-    return { parse, preambleOpen, ...build(tr.state, parse, preambleOpen, imageSource) }
+    if (tr.docChanged) {
+      parse = parseVisual(tr.state.doc.toString())
+      const merged = mergeMacros(parse)
+      macros = merged.macros
+      macrosKey = merged.macrosKey
+    } else if (macrosRefreshed) {
+      const merged = mergeMacros(parse)
+      macros = merged.macros
+      macrosKey = merged.macrosKey
+    }
+    if (!tr.docChanged && !tr.selection && !toggled && !macrosRefreshed) return value
+    const nextSig = touchedSignature(tr.state, parse, preambleOpen)
+    if (!tr.docChanged && !toggled && !macrosRefreshed && nextSig === value.touchedSig) return value
+    return {
+      parse,
+      macros,
+      macrosKey,
+      preambleOpen,
+      touchedSig: nextSig,
+      ...build(tr.state, parse, macros, macrosKey, preambleOpen, imageSource)
+    }
   },
   provide: (f) => [EditorView.decorations.from(f, (v) => v.decorations), EditorView.atomicRanges.of((view) => view.state.field(f).atomic)]
 })
 
-/** The visual editor extension. `images` loads pictures for \includegraphics. */
-export function visualEditor(images: ImageSource): Extension {
+/** The visual editor extension. `images` loads pictures for \includegraphics; `getProjectMacros` supplies thesis preamble macros. */
+export function visualEditor(images: ImageSource, getProjectMacros?: () => Record<string, string>): Extension {
   imageSource = images
+  if (getProjectMacros) projectMacrosGetter = getProjectMacros
   return [visualField, EditorView.editorAttributes.of({ class: 'cm-visual' })]
 }

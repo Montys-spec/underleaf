@@ -45,6 +45,7 @@ export class MathWidget extends RevealWidget {
     readonly tex: string,
     readonly display: boolean,
     readonly macros: Record<string, string>,
+    readonly macrosKey: string,
     revealAt: number,
     readonly preview = false
   ) {
@@ -52,13 +53,13 @@ export class MathWidget extends RevealWidget {
   }
 
   eq(other: MathWidget): boolean {
-    return other.tex === this.tex && other.display === this.display && other.preview === this.preview && JSON.stringify(other.macros) === JSON.stringify(this.macros)
+    return other.tex === this.tex && other.display === this.display && other.preview === this.preview && other.macrosKey === this.macrosKey
   }
 
   toDOM(view: EditorView): HTMLElement {
     const el = document.createElement(this.display ? 'div' : 'span')
     el.className = this.preview ? 'cm-v-math-preview' : this.display ? 'cm-v-math-display' : 'cm-v-math-inline'
-    el.innerHTML = renderMath(this.tex, this.display, this.macros)
+    el.innerHTML = renderMath(this.tex, this.display, this.macros, this.macrosKey)
     return this.preview ? el : this.attach(el, view)
   }
 
@@ -180,7 +181,7 @@ export class ImageWidget extends RevealWidget {
   }
 }
 
-function tableElement(rows: TableRow[], macros: Record<string, string>): HTMLElement {
+function tableElement(rows: TableRow[], macros: Record<string, string>, macrosKey: string): HTMLElement {
   const table = document.createElement('table')
   table.className = 'cm-v-table'
   const body = document.createElement('tbody')
@@ -196,7 +197,7 @@ function tableElement(rows: TableRow[], macros: Record<string, string>): HTMLEle
       const td = document.createElement('td')
       if (cell.span > 1) td.colSpan = cell.span
       if (cell.align) td.style.textAlign = cell.align
-      td.innerHTML = renderInline(cell.tex, macros)
+      td.innerHTML = renderInline(cell.tex, macros, macrosKey)
       tr.appendChild(td)
     }
     body.appendChild(tr)
@@ -209,19 +210,20 @@ export class TableWidget extends RevealWidget {
   constructor(
     readonly rows: TableRow[],
     readonly macros: Record<string, string>,
+    readonly macrosKey: string,
     revealAt: number
   ) {
     super(revealAt)
   }
 
   eq(other: TableWidget): boolean {
-    return JSON.stringify(other.rows) === JSON.stringify(this.rows)
+    return other.macrosKey === this.macrosKey && JSON.stringify(other.rows) === JSON.stringify(this.rows)
   }
 
   toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement('div')
     wrap.className = 'cm-v-table-wrap'
-    wrap.appendChild(tableElement(this.rows, this.macros))
+    wrap.appendChild(tableElement(this.rows, this.macros, this.macrosKey))
     return this.attach(wrap, view)
   }
 
@@ -243,6 +245,7 @@ export class FloatWidget extends RevealWidget {
   constructor(
     readonly content: FloatContent,
     readonly macros: Record<string, string>,
+    readonly macrosKey: string,
     readonly images: ImageSource,
     revealAt: number
   ) {
@@ -250,7 +253,7 @@ export class FloatWidget extends RevealWidget {
   }
 
   eq(other: FloatWidget): boolean {
-    return JSON.stringify(other.content) === JSON.stringify(this.content)
+    return other.macrosKey === this.macrosKey && JSON.stringify(other.content) === JSON.stringify(this.content)
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -260,7 +263,7 @@ export class FloatWidget extends RevealWidget {
       if (this.content.caption === null && !this.content.label) return null
       const cap = document.createElement('figcaption')
       const name = this.content.kind === 'figure' ? 'Figure' : 'Table'
-      cap.innerHTML = `<b>${name}:</b> ${this.content.caption !== null ? renderInline(this.content.caption, this.macros) : ''}`
+      cap.innerHTML = `<b>${name}:</b> ${this.content.caption !== null ? renderInline(this.content.caption, this.macros, this.macrosKey) : ''}`
       if (this.content.label) cap.innerHTML += ` <span class="cm-v-chip cm-v-label">${escapeHtml(this.content.label)}</span>`
       return cap
     }
@@ -270,7 +273,7 @@ export class FloatWidget extends RevealWidget {
     const media = document.createElement('div')
     media.className = 'cm-v-float-media'
     for (const g of this.content.graphics) media.appendChild(imageElement(g.path, g.options, this.images))
-    for (const t of this.content.tables) media.appendChild(tableElement(t, this.macros))
+    for (const t of this.content.tables) media.appendChild(tableElement(t, this.macros, this.macrosKey))
     if (media.childNodes.length) fig.appendChild(media)
     if (cap && this.content.kind === 'figure') fig.appendChild(cap)
     return this.attach(fig, view)
@@ -287,13 +290,14 @@ export class TitleWidget extends RevealWidget {
     readonly author: string | undefined,
     readonly date: string | undefined,
     readonly macros: Record<string, string>,
+    readonly macrosKey: string,
     revealAt: number
   ) {
     super(revealAt)
   }
 
   eq(other: TitleWidget): boolean {
-    return other.title === this.title && other.author === this.author && other.date === this.date
+    return other.title === this.title && other.author === this.author && other.date === this.date && other.macrosKey === this.macrosKey
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -303,7 +307,7 @@ export class TitleWidget extends RevealWidget {
       if (tex === undefined && fallback === undefined) return
       const d = document.createElement('div')
       d.className = cls
-      d.innerHTML = tex !== undefined ? renderInline(tex, this.macros) : fallback!
+      d.innerHTML = tex !== undefined ? renderInline(tex, this.macros, this.macrosKey) : fallback!
       el.appendChild(d)
     }
     line('cm-v-title', this.title, '<span class="cm-v-dim">No \\title set</span>')
@@ -319,13 +323,14 @@ export class EnvWidget extends RevealWidget {
     readonly name: string,
     readonly title: string | undefined,
     readonly macros: Record<string, string>,
+    readonly macrosKey: string,
     revealAt: number
   ) {
     super(revealAt)
   }
 
   eq(other: EnvWidget): boolean {
-    return other.name === this.name && other.title === this.title
+    return other.name === this.name && other.title === this.title && other.macrosKey === this.macrosKey
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -333,7 +338,7 @@ export class EnvWidget extends RevealWidget {
     const base = this.name.replace(/\*$/, '')
     el.className = `cm-v-env-label cm-v-env-${base}`
     const label = base.charAt(0).toUpperCase() + base.slice(1)
-    el.innerHTML = escapeHtml(label) + (this.title ? ` <span class="cm-v-env-title">(${renderInline(this.title, this.macros)})</span>` : '')
+    el.innerHTML = escapeHtml(label) + (this.title ? ` <span class="cm-v-env-title">(${renderInline(this.title, this.macros, this.macrosKey)})</span>` : '')
     return this.attach(el, view)
   }
 

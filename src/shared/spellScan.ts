@@ -15,20 +15,138 @@ const SKIP_FIRST_ARG = new Set(['href', 'textcolor', 'colorbox', 'hyperref', 're
 
 const NON_PROSE_ENVS = 'equation|align|alignat|flalign|gather|multline|eqnarray|math|displaymath|split|tikzpicture|verbatim|Verbatim|lstlisting|minted|comment|filecontents'
 
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i--) backslashes++
+  return backslashes % 2 === 1
+}
+
+function isCommentedAt(text: string, index: number): boolean {
+  const lineStart = text.lastIndexOf('\n', index - 1) + 1
+  for (let i = lineStart; i < index; i++) {
+    if (text[i] === '\\') {
+      i++
+      continue
+    }
+    if (text[i] === '%') return true
+  }
+  return false
+}
+
+function insideAny(ranges: [number, number][], pos: number): boolean {
+  for (const [a, b] of ranges) {
+    if (pos >= a && pos < b) return true
+  }
+  return false
+}
+
 /** Ranges of the document holding math or code that spans lines; spell checking skips them. */
 export function blockExclusions(text: string): [number, number][] {
   const out: [number, number][] = []
   const env = new RegExp(`\\\\begin\\{(${NON_PROSE_ENVS})(\\*?)\\}`, 'g')
   let m: RegExpExecArray | null
   while ((m = env.exec(text))) {
-    const end = text.indexOf(`\\end{${m[1]}${m[2]}}`, env.lastIndex)
-    const to = end === -1 ? text.length : end + m[1].length + m[2].length + 6
+    if (isCommentedAt(text, m.index) || isEscaped(text, m.index)) continue
+    const token = `\\end{${m[1]}${m[2]}}`
+    let searchFrom = env.lastIndex
+    let end = -1
+    while (searchFrom < text.length) {
+      const idx = text.indexOf(token, searchFrom)
+      if (idx === -1) break
+      if (!isCommentedAt(text, idx) && !isEscaped(text, idx)) {
+        end = idx
+        break
+      }
+      searchFrom = idx + token.length
+    }
+    const to = end === -1 ? text.length : end + token.length
     out.push([m.index, to])
     env.lastIndex = to
   }
+
   // Display math: \[ ... \] and $$ ... $$ may span lines.
   const display = /\\\[([\s\S]*?)\\\]|\$\$([\s\S]*?)\$\$/g
-  while ((m = display.exec(text))) out.push([m.index, m.index + m[0].length])
+  while ((m = display.exec(text))) {
+    if (isCommentedAt(text, m.index) || isEscaped(text, m.index) || insideAny(out, m.index)) continue
+    out.push([m.index, m.index + m[0].length])
+  }
+
+  out.sort((a, b) => a[0] - b[0])
+
+  // Multi-line inline math: $ ... $ spanning lines (bounded by blank lines so unclosed $ stays local).
+  const n = text.length
+  let i = 0
+  let rangeIdx = 0
+  while (i < n) {
+    while (rangeIdx < out.length && out[rangeIdx][1] <= i) rangeIdx++
+    if (rangeIdx < out.length && i >= out[rangeIdx][0] && i < out[rangeIdx][1]) {
+      i = out[rangeIdx][1]
+      continue
+    }
+    const c = text[i]
+    if (c === '%') {
+      const nl = text.indexOf('\n', i)
+      i = nl === -1 ? n : nl + 1
+      continue
+    }
+    if (c === '\\') {
+      // Skip \verb*?<delim>...<delim>
+      const verb = /^verb\*?/.exec(text.slice(i + 1))
+      if (verb) {
+        const delimPos = i + 1 + verb[0].length
+        if (delimPos < n && text[delimPos] !== '\n') {
+          const delim = text[delimPos]
+          const close = text.indexOf(delim, delimPos + 1)
+          const nl = text.indexOf('\n', delimPos + 1)
+          i = close !== -1 && (nl === -1 || close < nl) ? close + 1 : nl === -1 ? n : nl + 1
+          continue
+        }
+      }
+      i += 2
+      continue
+    }
+    if (c === '$' && text[i + 1] !== '$') {
+      const start = i
+      let j = i + 1
+      let hasNewline = false
+      let closed = -1
+      while (j < n) {
+        const ch = text[j]
+        if (ch === '%') {
+          const nl = text.indexOf('\n', j)
+          if (nl === -1) break
+          hasNewline = true
+          j = nl + 1
+          // Stop on blank line
+          if (/^[ \t]*\r?\n/.test(text.slice(j))) break
+          continue
+        }
+        if (ch === '\\') {
+          j += 2
+          continue
+        }
+        if (ch === '\n') {
+          hasNewline = true
+          j++
+          if (/^[ \t]*\r?\n/.test(text.slice(j))) break
+          continue
+        }
+        if (ch === '$') {
+          if (text[j + 1] === '$') break
+          closed = j + 1
+          break
+        }
+        j++
+      }
+      if (closed !== -1) {
+        if (hasNewline) out.push([start, closed])
+        i = closed
+        continue
+      }
+    }
+    i++
+  }
+
   return out.sort((a, b) => a[0] - b[0])
 }
 
@@ -49,7 +167,7 @@ const WORD = /[\p{L}][\p{L}\p{M}'’]*/uy
 
 /**
  * Finds prose words on one line of LaTeX: skips commands, their identifier
- * arguments, inline math and comments. Returns [start, end) offsets in the line.
+ * arguments, inline math, \verb|...| and comments. Returns [start, end) offsets in the line.
  */
 export function proseWords(line: string): [number, number][] {
   const words: [number, number][] = []
@@ -69,6 +187,22 @@ export function proseWords(line: string): [number, number][] {
       }
       i += 1 + name.length
       const base = name.replace(/\*$/, '')
+      if (base === 'verb') {
+        if (i < n) {
+          const delim = line[i]
+          i = indexAfter(line, delim, i + 1)
+        }
+        continue
+      }
+      if (base === 'lstinline') {
+        while (line[i] === ' ') i++
+        if (line[i] === '[') i = skipGroup(line, i, '[', ']')
+        while (line[i] === ' ') i++
+        if (i < n) {
+          i = line[i] === '{' ? skipGroup(line, i, '{', '}') : indexAfter(line, line[i], i + 1)
+        }
+        continue
+      }
       const skipAll = SKIP_ALL_ARGS.has(base)
       let first = true
       // Options in [...] are never prose; skip argument groups depending on the command.
@@ -83,7 +217,23 @@ export function proseWords(line: string): [number, number][] {
       continue
     }
     if (c === '$') {
-      i = indexAfter(line, '$', i + 1)
+      if (line[i + 1] === '$') {
+        i = indexAfter(line, '$$', i + 2)
+      } else {
+        let j = i + 1
+        while (j < n) {
+          if (line[j] === '\\') {
+            j += 2
+            continue
+          }
+          if (line[j] === '$') {
+            j++
+            break
+          }
+          j++
+        }
+        i = j
+      }
       continue
     }
     WORD.lastIndex = i
@@ -97,6 +247,29 @@ export function proseWords(line: string): [number, number][] {
     i++
   }
   return words
+}
+
+/** Fast live prose word count for a LaTeX buffer or selection. */
+export function countProseWords(text: string): number {
+  if (!text) return 0
+  const beginMatch = /\\begin\s*\{document\}/.exec(text)
+  const bodyOffset = beginMatch ? beginMatch.index + beginMatch[0].length : 0
+  const body = bodyOffset > 0 ? text.slice(bodyOffset) : text
+  const exclusions = blockExclusions(body)
+  let exIdx = 0
+  let count = 0
+  let pos = 0
+  const lines = body.split('\n')
+  for (const line of lines) {
+    for (const [s] of proseWords(line)) {
+      const abs = pos + s
+      while (exIdx < exclusions.length && exclusions[exIdx][1] <= abs) exIdx++
+      if (exIdx < exclusions.length && abs >= exclusions[exIdx][0] && abs < exclusions[exIdx][1]) continue
+      count++
+    }
+    pos += line.length + 1
+  }
+  return count
 }
 
 function indexAfter(s: string, token: string, from: number): number {

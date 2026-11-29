@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 import path from 'node:path'
 import type { SyncTexBox, SyncTexSource } from '@shared/types'
 import { TOOL_ENV } from './tools'
@@ -12,9 +13,19 @@ function run(args: string[], cwd: string): Promise<string> {
   })
 }
 
+function canonicalize(p: string, cwd: string): string {
+  const abs = path.resolve(cwd, p)
+  try {
+    return realpathSync(abs)
+  } catch {
+    return abs
+  }
+}
+
 /** Source position → boxes in the PDF (page coordinates in PDF points, origin top-left). */
-export async function forwardSearch(pdf: string, file: string, line: number, column: number): Promise<SyncTexBox[]> {
-  const out = await run(['view', '-i', `${line}:${Math.max(column, 0)}:${file}`, '-o', pdf], path.dirname(file))
+export async function forwardSearch(pdf: string, file: string, line: number, column: number, mainDir?: string): Promise<SyncTexBox[]> {
+  const cwd = mainDir ?? path.dirname(file)
+  const out = await run(['view', '-i', `${line}:${Math.max(column, 0)}:${file}`, '-o', pdf], cwd)
   const boxes: SyncTexBox[] = []
   let cur: Partial<SyncTexBox> = {}
   for (const l of out.split('\n')) {
@@ -35,11 +46,12 @@ export async function forwardSearch(pdf: string, file: string, line: number, col
 }
 
 /** PDF position → absolute source file and line. */
-export async function inverseSearch(pdf: string, page: number, x: number, y: number): Promise<SyncTexSource | null> {
-  const out = await run(['edit', '-o', `${page}:${x}:${y}:${pdf}`], path.dirname(pdf))
+export async function inverseSearch(pdf: string, page: number, x: number, y: number, mainDir?: string): Promise<SyncTexSource | null> {
+  const cwd = mainDir ?? path.dirname(pdf)
+  const out = await run(['edit', '-o', `${page}:${x}:${y}:${pdf}`], cwd)
   const input = /^Input:(.*)$/m.exec(out)?.[1]
   const line = Number(/^Line:(-?\d+)$/m.exec(out)?.[1])
   const column = Number(/^Column:(-?\d+)$/m.exec(out)?.[1])
   if (!input || !(line > 0)) return null
-  return { file: path.resolve(input.trim()), line, column: column > 0 ? column : undefined }
+  return { file: canonicalize(input.trim(), cwd), line, column: column > 0 ? column : undefined }
 }

@@ -72,3 +72,42 @@ test('picks bibliography problems out of latexmk output, ignoring its summaries'
     ]
   )
 })
+
+test('parses quoted paths with spaces, LuaTeX/XeTeX/xdvipdfmx warnings, and unbalanced parens', () => {
+  const log = [
+    '("chapters/Chapter 1.tex"',
+    'LuaTeX Warning: Font feature not found on input line 9.',
+    'XeTeX Warning: Missing glyph in font on input line 14.',
+    'xdvipdfmx:warning: Couldn\'t open font map file',
+    '"chapters/Chapter 1.tex":22: Undefined control sequence.',
+    'l.22 \\badcmd',
+    'extra closing parens )))))))',
+    ')',
+    '(./main.tex',
+    'xdvipdfmx:fatal: Invalid font',
+    ')'
+  ].join('\n')
+  const entries = parseLatexLog(log, opts)
+  assert.ok(entries.some((e) => e.level === 'warning' && e.file === 'chapters/Chapter 1.tex' && e.line === 9 && /Font feature/.test(e.message)))
+  assert.ok(entries.some((e) => e.level === 'warning' && e.file === 'chapters/Chapter 1.tex' && e.line === 14 && /Missing glyph/.test(e.message)))
+  assert.ok(entries.some((e) => e.level === 'warning' && e.file === 'chapters/Chapter 1.tex' && /xdvipdfmx/.test(e.message)))
+  assert.ok(entries.some((e) => e.level === 'error' && e.file === 'chapters/Chapter 1.tex' && e.line === 22 && /Undefined control sequence/.test(e.message)))
+  assert.ok(entries.some((e) => e.level === 'error' && e.file === 'main.tex' && /Invalid font/.test(e.message)))
+})
+
+test('extracts .bib file and line from BibTeX and Biber errors', () => {
+  const out = [
+    'Repeated entry---line 42 of file refs.bib',
+    'ERROR - BibTeX subsystem: /tmp/biber_tmp_123/refs.bib_9981.utf8, line 17, syntax error: found "foo"',
+    "WARN - Invalid date in 'bib/sources.bib' on line 88"
+  ].join('\n')
+  const entries = latexmkEntries(out, opts)
+  assert.deepEqual(
+    entries.map((e) => ({ level: e.level, file: e.file, line: e.line })),
+    [
+      { level: 'error', file: 'refs.bib', line: 42 },
+      { level: 'error', file: 'refs.bib', line: 17 },
+      { level: 'warning', file: 'bib/sources.bib', line: 88 }
+    ]
+  )
+})

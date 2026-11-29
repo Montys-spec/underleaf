@@ -1,10 +1,22 @@
 import { findReferences, jumpToDefinition, renameSymbol, serverCompletionSource } from '@codemirror/lsp-client'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { documentLanguage, findOutline, type OutlineItem } from '@shared/texScan'
-import { parseVisual } from '@shared/visualParse'
-import type { CompileResult, Compiler, FileNode, LogEntry, LspStatus, MenuCommand, ProjectInfo, ProjectSettings, ProjectSymbols } from '@shared/types'
+import type {
+  CompileResult,
+  CompileTargetMode,
+  Compiler,
+  FileNode,
+  LogEntry,
+  LspStatus,
+  MenuCommand,
+  ProjectInfo,
+  ProjectOutlineItem,
+  ProjectPreambleContext,
+  ProjectSettings,
+  ProjectSymbols
+} from '@shared/types'
 import { fallbackSource, snippetSource } from '../editor/completions'
-import { EditorManager } from '../editor/manager'
+import { EditorManager, LATEX_EXT } from '../editor/manager'
 import { forgetWord, ignoreWord, misspelledWordAt, proseSample } from '../editor/spell'
 import type { ImageSource } from '../editor/visual/widgets'
 import { TexlabClient } from '../lsp/texlab'
@@ -17,14 +29,17 @@ import { BINARY_EXT, EditorPane, IMAGE_EXT } from './EditorPane'
 import { EditorToolbar, type EditorMode } from './EditorToolbar'
 import { FileTree, parentDir } from './FileTree'
 import { GitPanel } from './GitPanel'
-import { FilesIcon, GitIcon, HomeIcon, LeafIcon, SearchIcon, SettingsIcon, TextIcon } from './icons'
+import { FilesIcon, GitIcon, HomeIcon, LeafIcon, SearchIcon, SettingsIcon, SidebarIcon, TextIcon } from './icons'
 import { Outline } from './Outline'
 import { PdfPane, type SyncRequest, type ZoomRequest } from './PdfPane'
+import { QuickOpen } from './QuickOpen'
 import { SearchPanel } from './SearchPanel'
 import { Splitter } from './Splitter'
+import { StatusBar } from './StatusBar'
 
 const api = window.underleaf
-const AUTOSAVE_MS = 1000
+const AUTOSAVE_MS = 800
+const AUTOCOMPILE_MS = 2500
 const SPLITTER_W = 5
 
 type SidebarTab = 'files' | 'search' | 'git'
@@ -49,6 +64,16 @@ function flatten(nodes: FileNode[], out: string[] = []): string[] {
     else out.push(n.path)
   }
   return out
+}
+
+function hasDir(nodes: FileNode[], dirPath: string): boolean {
+  for (const n of nodes) {
+    if (n.type === 'dir') {
+      if (n.path === dirPath) return true
+      if (dirPath.startsWith(n.path + '/') && n.children && hasDir(n.children, dirPath)) return true
+    }
+  }
+  return false
 }
 
 /** `target` written relative to directory `from` (both project-relative). */
@@ -86,45 +111,78 @@ export function Workspace({ initial, onLeave }: Props) {
   const [tabs, setTabs] = useState<string[]>([])
   const [active, setActive] = useState<string | null>(null)
   const [dirty, setDirty] = useState<Set<string>>(new Set())
+  const [conflicted, setConflicted] = useState<Set<string>>(new Set())
   const [compiling, setCompiling] = useState(false)
+  const [compileStage, setCompileStage] = useState<string | null>(null)
   const [result, setResult] = useState<CompileResult | null>(null)
-  const [pdf, setPdf] = useState<Uint8Array | null>(null)
+  const [pdfUrl, setPdfUrl] = useState<string | null>(null)
   const [showLogs, setShowLogs] = useState(false)
   const [zoomRequest, setZoomRequest] = useState<ZoomRequest | null>(null)
   const [syncRequest, setSyncRequest] = useState<SyncRequest | null>(null)
+  const [pdfSearchSeq, setPdfSearchSeq] = useState(0)
   const [prompt, setPrompt] = useState<PromptRequest | null>(null)
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null)
   const [menu, setMenu] = useState<MenuRequest | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [wordCountOpen, setWordCountOpen] = useState(false)
+  const [quickOpen, setQuickOpen] = useState(false)
   const [diffPath, setDiffPath] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
+  const [sidebarVisible, setSidebarVisible] = useState(() => load('sidebarVisible', true))
   const [sidebarW, setSidebarW] = useState(() => load('sidebarWidth', 240))
   const [editorFrac, setEditorFrac] = useState(() => load('editorFraction', 0.5))
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>(() => load('sidebarTab', 'files'))
   const [outlineOpen, setOutlineOpen] = useState(() => load('outlineOpen', true))
-  const [outline, setOutline] = useState<OutlineItem[]>([])
-  const [cursorLine, setCursorLine] = useState(1)
+  const [fileOutline, setFileOutline] = useState<OutlineItem[]>([])
+  const [projectOutlineItems, setProjectOutlineItems] = useState<ProjectOutlineItem[]>([])
   const [searchFocus, setSearchFocus] = useState(0)
   const [gitRefresh, setGitRefresh] = useState(0)
   const [lspStatus, setLspStatus] = useState<LspStatus>({ available: false, error: 'Starting texlab…' })
+  const [activeSpellLang, setActiveSpellLang] = useState<string | null | undefined>(null)
   const prefs = usePrefs()
 
   const bodyRef = useRef<HTMLDivElement>(null)
   const compilingRef = useRef(false)
   const pendingCompile = useRef(false)
   const autosaveTimer = useRef<number | undefined>(undefined)
+  const autocompileTimer = useRef<number | undefined>(undefined)
   const outlineTimer = useRef<number | undefined>(undefined)
+  const toastTimer = useRef<number | undefined>(undefined)
+  const saveChainRef = useRef<Promise<void> | null>(null)
+  const saveAgainRef = useRef(false)
+  const errorCursorRef = useRef(-1)
   const resultRef = useRef<CompileResult | null>(null)
   const symbolsRef = useRef<ProjectSymbols | null>(null)
+  const conflictedRef = useRef<Set<string>>(new Set())
+  conflictedRef.current = conflicted
   // Detected spelling language per open file (when the preference is "auto").
   const spellLangs = useRef(new Map<string, string | null>())
-  const filesRef = useRef<string[]>(flatten(initial.tree))
-  filesRef.current = flatten(info.tree)
-  const mainDirRef = useRef(parentDir(initial.settings.mainFile))
-  mainDirRef.current = parentDir(info.settings.mainFile)
-  const graphicsPaths = useRef<string[]>([])
+  const allFiles = useMemo(() => flatten(info.tree), [info.tree])
+  const filesRef = useRef<string[]>(allFiles)
+  filesRef.current = allFiles
+  const treeRef = useRef<FileNode[]>(info.tree)
+  treeRef.current = info.tree
+  const mainDir = useMemo(() => parentDir(info.settings.mainFile), [info.settings.mainFile])
+  const mainDirRef = useRef(mainDir)
+  mainDirRef.current = mainDir
+  const preambleCtxRef = useRef<ProjectPreambleContext>({
+    macros: {},
+    graphicsPaths: [],
+    language: null,
+    needsUnicodeEngine: false,
+    files: [initial.settings.mainFile]
+  })
   const imageCache = useRef(new Map<string, Promise<string | null>>())
+
+  const clearImageCache = useCallback(() => {
+    const entries = [...imageCache.current.values()]
+    imageCache.current.clear()
+    for (const p of entries) {
+      void p.then((url) => {
+        if (url && url.startsWith('blob:')) URL.revokeObjectURL(url)
+      })
+    }
+  }, [])
 
   // Loads figures for the visual editor the way LaTeX finds them: relative to the main
   // document, through \graphicspath, with or without a file extension.
@@ -134,7 +192,7 @@ export function Workspace({ initial, onLeave }: Props) {
         const cached = imageCache.current.get(path)
         if (cached) return cached
         const files = new Set(filesRef.current)
-        const dirs = [...graphicsPaths.current, ...FIGURE_DIRS]
+        const dirs = [...preambleCtxRef.current.graphicsPaths, ...FIGURE_DIRS]
         let found: string | null = null
         for (const dir of dirs) {
           const base = joinNormal(mainDirRef.current, dir + path)
@@ -161,14 +219,6 @@ export function Workspace({ initial, onLeave }: Props) {
     []
   )
 
-  const setEditorMode = useCallback(
-    (mode: EditorMode) => {
-      setPrefs({ editorMode: mode })
-      manager.setVisual(mode === 'visual', images)
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [images]
-  )
   const texlabRef = useRef<TexlabClient | null>(null)
   const tabsRef = useRef<string[]>([])
   tabsRef.current = tabs
@@ -195,10 +245,11 @@ export function Workspace({ initial, onLeave }: Props) {
             else next.delete(path)
             return next
           })
-          if (isDirty) actions.current.scheduleAutosave()
+          if (isDirty && !conflictedRef.current.has(path)) {
+            actions.current.scheduleAutosave()
+          }
           actions.current.outlineChanged()
         },
-        onCursor: (_path, line) => setCursorLine(line),
         onContextMenu: (pos, x, y) => actions.current.contextMenu(pos, x, y),
         onSave: () => actions.current.compile(),
         onCompile: () => actions.current.compile(),
@@ -210,10 +261,20 @@ export function Workspace({ initial, onLeave }: Props) {
           const pref = getPrefs().spellLanguage
           if (pref !== 'auto') return pref
           const path = activeRef.current
-          return path && spellLangs.current.has(path) ? spellLangs.current.get(path) : undefined
+          if (!path) return undefined
+          if (spellLangs.current.has(path)) return spellLangs.current.get(path)
+          return preambleCtxRef.current.language ?? undefined
         }
       }),
     []
+  )
+
+  const setEditorMode = useCallback(
+    (mode: EditorMode) => {
+      setPrefs({ editorMode: mode })
+      manager.setVisual(mode === 'visual', images, () => preambleCtxRef.current.macros)
+    },
+    [images, manager]
   )
 
   // Lets scripted smoke tests (UNDERLEAF_CAPTURE_JS) reach the editor.
@@ -225,7 +286,8 @@ export function Workspace({ initial, onLeave }: Props) {
 
   const notify = useCallback((message: string) => {
     setToast(message)
-    window.setTimeout(() => setToast((t) => (t === message ? null : t)), 5000)
+    window.clearTimeout(toastTimer.current)
+    toastTimer.current = window.setTimeout(() => setToast((t) => (t === message ? null : t)), 5000)
   }, [])
 
   const showError = useCallback((err: unknown) => notify(errorMessage(err)), [notify])
@@ -236,42 +298,91 @@ export function Workspace({ initial, onLeave }: Props) {
     symbolsRef.current = await api.getSymbols().catch(() => symbolsRef.current)
   }, [])
 
+  const refreshProjectOutline = useCallback(async () => {
+    const items = await api.getProjectOutline().catch(() => null)
+    if (items) setProjectOutlineItems(items)
+  }, [])
+
+  const refreshPreamble = useCallback(async () => {
+    const ctx = await api.getPreambleContext().catch(() => null)
+    if (!ctx) return
+    const prevLang = preambleCtxRef.current.language
+    preambleCtxRef.current = ctx
+    manager.refreshVisualMacros()
+    if (prevLang !== ctx.language) {
+      // Chapter files inheriting project language should re-evaluate spell checking.
+      spellLangs.current.clear()
+      manager.refreshSpelling()
+      const cur = activeRef.current
+      if (cur && LATEX_EXT.test(cur)) setActiveSpellLang(ctx.language)
+    }
+  }, [manager])
+
+  /** Serialized, coalescing save queue so concurrent saves never overlap or corrupt saved state. */
   const saveAll = useCallback(async () => {
     window.clearTimeout(autosaveTimer.current)
-    const paths = manager.dirtyPaths()
-    for (const path of paths) {
-      const content = manager.content(path)!
-      try {
-        await api.writeFile(path, content)
-        manager.markSaved(path, content)
-      } catch (err) {
-        showError(err)
-      }
+    if (saveChainRef.current) {
+      saveAgainRef.current = true
+      await saveChainRef.current
+      return
     }
-    setDirty(new Set(manager.dirtyPaths()))
-    if (paths.length) {
-      void refreshSymbols()
-      // The file watcher ignores the app's own writes, so tell the git panel directly.
-      setGitRefresh((n) => n + 1)
+    const run = async () => {
+      do {
+        saveAgainRef.current = false
+        const paths = manager.dirtyPaths().filter((p) => !conflictedRef.current.has(p))
+        let wroteAny = false
+        let touchedPreamble = false
+        for (const path of paths) {
+          const docSnapshot = manager.docOf(path)
+          if (!docSnapshot) continue
+          const content = docSnapshot.toString()
+          try {
+            await api.writeFile(path, content)
+            manager.markSaved(path, docSnapshot)
+            texlabRef.current?.didSave(`${initial.root}/${path}`)
+            wroteAny = true
+            if (preambleCtxRef.current.files.includes(path)) touchedPreamble = true
+          } catch (err) {
+            showError(err)
+          }
+        }
+        setDirty(new Set(manager.dirtyPaths()))
+        if (wroteAny) {
+          void refreshSymbols()
+          void refreshProjectOutline()
+          if (touchedPreamble) void refreshPreamble()
+          // The file watcher ignores the app's own writes, so tell the git panel directly.
+          setGitRefresh((n) => n + 1)
+        }
+      } while (saveAgainRef.current)
     }
-  }, [manager, refreshSymbols, showError])
+    const p = run().finally(() => {
+      if (saveChainRef.current === p) saveChainRef.current = null
+    })
+    saveChainRef.current = p
+    await p
+  }, [initial.root, manager, refreshPreamble, refreshProjectOutline, refreshSymbols, showError])
 
   const compile = useCallback(async () => {
+    window.clearTimeout(autocompileTimer.current)
     if (compilingRef.current) {
       pendingCompile.current = true
       return
     }
     compilingRef.current = true
     setCompiling(true)
+    setCompileStage('Starting…')
     try {
       await saveAll()
       const res = await api.compile(activeRef.current ?? undefined, getPrefs().savePdf)
       resultRef.current = res
+      errorCursorRef.current = -1
       setResult(res)
       manager.applyCompileDiagnostics(res.entries)
-      if (res.hasPdf) setPdf(await api.readPdf())
-      else if (res.status !== 'cancelled') {
-        setPdf(null)
+      if (res.hasPdf) {
+        setPdfUrl(await api.getPdfUrl())
+      } else if (res.status !== 'cancelled') {
+        setPdfUrl(null)
         setShowLogs(true)
       }
     } catch (err) {
@@ -279,6 +390,7 @@ export function Workspace({ initial, onLeave }: Props) {
     } finally {
       compilingRef.current = false
       setCompiling(false)
+      setCompileStage(null)
       if (pendingCompile.current) {
         pendingCompile.current = false
         void compile()
@@ -316,6 +428,13 @@ export function Workspace({ initial, onLeave }: Props) {
       if (paths.length === 0) return
       if (shouldSave) await saveAll()
       for (const p of paths) manager.close(p)
+      setDirty(new Set(manager.dirtyPaths()))
+      setConflicted((prev) => {
+        if (!paths.some((p) => prev.has(p))) return prev
+        const next = new Set(prev)
+        for (const p of paths) next.delete(p)
+        return next
+      })
       const current = tabsRef.current
       const remaining = current.filter((t) => !paths.includes(t))
       setTabs(remaining)
@@ -338,6 +457,55 @@ export function Workspace({ initial, onLeave }: Props) {
   )
 
   const jumpTo = useCallback((entry: LogEntry) => entry.file && void openAt(entry.file, entry.line), [openAt])
+
+  const jumpNextError = useCallback(
+    (dir: 1 | -1) => {
+      const entries = resultRef.current?.entries ?? []
+      const errors = entries.filter((e) => e.level === 'error' && e.file)
+      const pool = errors.length > 0 ? errors : entries.filter((e) => e.level === 'warning' && e.file)
+      if (!pool.length) {
+        notify('No errors or warnings in the last build.')
+        return
+      }
+      const next = (errorCursorRef.current + dir + pool.length) % pool.length
+      errorCursorRef.current = next
+      jumpTo(pool[next])
+    },
+    [jumpTo, notify]
+  )
+
+  const resolveConflict = useCallback(
+    async (path: string, action: 'keep' | 'reload' | 'dismiss') => {
+      setConflicted((prev) => {
+        const next = new Set(prev)
+        next.delete(path)
+        return next
+      })
+      if (action === 'keep') {
+        const docSnap = manager.docOf(path)
+        if (docSnap) {
+          try {
+            const content = docSnap.toString()
+            await api.writeFile(path, content)
+            manager.markSaved(path, docSnap)
+            texlabRef.current?.didSave(`${initial.root}/${path}`)
+            setDirty(new Set(manager.dirtyPaths()))
+            notify(`Saved your version of ${path.split('/').pop()}.`)
+          } catch (err) {
+            showError(err)
+          }
+        }
+      } else if (action === 'reload') {
+        const disk = await api.readFile(path).catch(() => null)
+        if (disk !== null) {
+          manager.forceReloadFromDisk(path, disk)
+          setDirty(new Set(manager.dirtyPaths()))
+          notify(`Reloaded ${path.split('/').pop()} from disk.`)
+        }
+      }
+    },
+    [initial.root, manager, notify, showError]
+  )
 
   // ---- SyncTeX -----------------------------------------------------------------------------
 
@@ -362,7 +530,7 @@ export function Workspace({ initial, onLeave }: Props) {
     async (page: number, x: number, y: number) => {
       try {
         const hit = await api.syncInverse(page, x, y)
-        if (hit) await openAt(hit.file, hit.line)
+        if (hit) await openAt(hit.file, hit.line, hit.column ? hit.column - 1 : undefined)
         else notify('No matching source line for this spot.')
       } catch (err) {
         showError(err)
@@ -377,18 +545,29 @@ export function Workspace({ initial, onLeave }: Props) {
     async (s: ProjectSettings) => {
       const saved = await api.saveSettings(s)
       setInfo((prev) => ({ ...prev, settings: saved }))
+      void refreshPreamble()
+      void refreshProjectOutline()
       void compile()
     },
-    [compile]
+    [compile, refreshPreamble, refreshProjectOutline]
   )
 
   const saveAllSettings = useCallback(
-    async (s: ProjectSettings, prefs: Prefs) => {
+    async (s: ProjectSettings, nextPrefs: Prefs) => {
       const before = getPrefs()
-      setPrefs(prefs)
-      if (before.spellCheck !== prefs.spellCheck || before.spellLanguage !== prefs.spellLanguage) manager.refreshSpelling()
-      if (before.styleHints !== prefs.styleHints) void texlabRef.current?.reconfigure({ chktex: prefs.styleHints })
-      if (s.mainFile !== info.settings.mainFile || s.compiler !== info.settings.compiler) await saveProjectSettings(s)
+      setPrefs(nextPrefs)
+      if (before.spellCheck !== nextPrefs.spellCheck || before.spellLanguage !== nextPrefs.spellLanguage) manager.refreshSpelling()
+      if (before.styleHints !== nextPrefs.styleHints) void texlabRef.current?.reconfigure({ chktex: nextPrefs.styleHints })
+      const cur = info.settings
+      if (
+        s.mainFile !== cur.mainFile ||
+        s.compiler !== cur.compiler ||
+        (s.compileTargetMode ?? 'auto') !== (cur.compileTargetMode ?? 'auto') ||
+        Boolean(s.shellEscape) !== Boolean(cur.shellEscape) ||
+        Boolean(s.draftMode) !== Boolean(cur.draftMode)
+      ) {
+        await saveProjectSettings(s)
+      }
     },
     [info.settings, manager, saveProjectSettings]
   )
@@ -408,126 +587,179 @@ export function Workspace({ initial, onLeave }: Props) {
 
   // ---- File operations -------------------------------------------------------------------
 
-  const newFile = (dir: string) =>
-    setPrompt({
-      title: 'New file',
-      label: dir ? `File name (in ${dir}/)` : 'File name',
-      initial: 'untitled.tex',
-      confirmLabel: 'Create',
-      selectStem: true,
-      onSubmit: async (name) => {
-        const path = joinPath(dir, name)
-        await api.createFile(path)
-        await refresh()
-        await openFile(path)
+  const newFile = useCallback(
+    (dir: string) =>
+      setPrompt({
+        title: 'New file',
+        label: dir ? `File name (in ${dir}/)` : 'File name',
+        initial: 'untitled.tex',
+        confirmLabel: 'Create',
+        selectStem: true,
+        onSubmit: async (name) => {
+          const path = joinPath(dir, name)
+          await api.createFile(path)
+          await refresh()
+          await openFile(path)
+        }
+      }),
+    [openFile, refresh]
+  )
+
+  const newFolder = useCallback(
+    (dir: string) =>
+      setPrompt({
+        title: 'New folder',
+        label: dir ? `Folder name (in ${dir}/)` : 'Folder name',
+        initial: 'figures',
+        confirmLabel: 'Create',
+        onSubmit: async (name) => {
+          await api.createFolder(joinPath(dir, name))
+          await refresh()
+        }
+      }),
+    [refresh]
+  )
+
+  const upload = useCallback(
+    async (dir: string) => {
+      try {
+        const added = await api.importFiles(dir)
+        if (added.length) await refresh()
+      } catch (err) {
+        showError(err)
       }
-    })
+    },
+    [refresh, showError]
+  )
 
-  const newFolder = (dir: string) =>
-    setPrompt({
-      title: 'New folder',
-      label: dir ? `Folder name (in ${dir}/)` : 'Folder name',
-      initial: 'figures',
-      confirmLabel: 'Create',
-      onSubmit: async (name) => {
-        await api.createFolder(joinPath(dir, name))
-        await refresh()
+  const movePath = useCallback(
+    async (from: string, to: string) => {
+      await saveAll()
+      await api.renamePath(from, to)
+      // Carry open tabs (including everything inside a moved folder) over to the new path.
+      const remap = (p: string) => (p === from ? to : p.startsWith(from + '/') ? to + p.slice(from.length) : p)
+      for (const t of tabsRef.current) if (remap(t) !== t) manager.rename(t, remap(t))
+      setTabs((prev) => prev.map(remap))
+      setActive((prev) => (prev ? remap(prev) : prev))
+      if (remap(info.settings.mainFile) !== info.settings.mainFile) {
+        await saveProjectSettings({ ...info.settings, mainFile: remap(info.settings.mainFile) })
       }
-    })
+      await refresh()
+      void refreshProjectOutline()
+    },
+    [info.settings, manager, refresh, refreshProjectOutline, saveAll, saveProjectSettings]
+  )
 
-  const upload = async (dir: string) => {
-    try {
-      const added = await api.importFiles(dir)
-      if (added.length) await refresh()
-    } catch (err) {
-      showError(err)
-    }
-  }
+  const rename = useCallback(
+    (node: FileNode) =>
+      setPrompt({
+        title: `Rename ${node.type === 'dir' ? 'folder' : 'file'}`,
+        label: 'New name',
+        initial: node.name,
+        confirmLabel: 'Rename',
+        selectStem: node.type === 'file',
+        onSubmit: async (name) => {
+          if (name.includes('/')) throw new Error('Names cannot contain "/". Drag the file onto a folder to move it.')
+          if (name !== node.name) await movePath(node.path, joinPath(parentDir(node.path), name))
+        }
+      }),
+    [movePath]
+  )
 
-  const movePath = async (from: string, to: string) => {
-    await saveAll()
-    await api.renamePath(from, to)
-    // Carry open tabs (including everything inside a moved folder) over to the new path.
-    const remap = (p: string) => (p === from ? to : p.startsWith(from + '/') ? to + p.slice(from.length) : p)
-    for (const t of tabsRef.current) if (remap(t) !== t) manager.rename(t, remap(t))
-    setTabs((prev) => prev.map(remap))
-    setActive((prev) => (prev ? remap(prev) : prev))
-    if (remap(info.settings.mainFile) !== info.settings.mainFile) {
-      await saveProjectSettings({ ...info.settings, mainFile: remap(info.settings.mainFile) })
-    }
-    await refresh()
-  }
+  const remove = useCallback(
+    (node: FileNode) =>
+      setConfirm({
+        title: `Delete ${node.type === 'dir' ? 'folder' : 'file'}`,
+        message: (
+          <p>
+            Move <b>{node.path}</b> to the Trash? You can restore it from the Trash in Finder.
+          </p>
+        ),
+        confirmLabel: 'Move to Trash',
+        danger: true,
+        onConfirm: async () => {
+          await api.trashPath(node.path)
+          await closeTabs(
+            tabsRef.current.filter((t) => t === node.path || t.startsWith(node.path + '/')),
+            { save: false }
+          )
+          await refresh()
+          void refreshProjectOutline()
+        }
+      }),
+    [closeTabs, refresh, refreshProjectOutline]
+  )
 
-  const rename = (node: FileNode) =>
-    setPrompt({
-      title: `Rename ${node.type === 'dir' ? 'folder' : 'file'}`,
-      label: 'New name',
-      initial: node.name,
-      confirmLabel: 'Rename',
-      selectStem: node.type === 'file',
-      onSubmit: async (name) => {
-        if (name.includes('/')) throw new Error('Names cannot contain "/". Drag the file onto a folder to move it.')
-        if (name !== node.name) await movePath(node.path, joinPath(parentDir(node.path), name))
+  const dropExternal = useCallback(
+    async (dir: string, files: File[]) => {
+      try {
+        const sources = files.map((f) => api.getPathForFile(f)).filter(Boolean)
+        const added = await api.importFiles(dir, sources)
+        if (added.length) await refresh()
+      } catch (err) {
+        showError(err)
       }
-    })
+    },
+    [refresh, showError]
+  )
 
-  const remove = (node: FileNode) =>
-    setConfirm({
-      title: `Delete ${node.type === 'dir' ? 'folder' : 'file'}`,
-      message: (
-        <p>
-          Move <b>{node.path}</b> to the Trash? You can restore it from the Trash in Finder.
-        </p>
-      ),
-      confirmLabel: 'Move to Trash',
-      danger: true,
-      onConfirm: async () => {
-        await api.trashPath(node.path)
-        await closeTabs(
-          tabsRef.current.filter((t) => t === node.path || t.startsWith(node.path + '/')),
-          { save: false }
-        )
-        await refresh()
+  const treeContextMenu = useCallback(
+    (node: FileNode | null, x: number, y: number) => {
+      const dir = node ? (node.type === 'dir' ? node.path : parentDir(node.path)) : ''
+      const items: MenuItem[] = []
+      if (node?.type === 'file' && node.path.endsWith('.tex') && node.path !== info.settings.mainFile) {
+        items.push({ label: 'Set as main document', onSelect: () => void saveProjectSettings({ ...info.settings, mainFile: node.path }) })
       }
-    })
-
-  const dropExternal = async (dir: string, files: File[]) => {
-    try {
-      const sources = files.map((f) => api.getPathForFile(f)).filter(Boolean)
-      const added = await api.importFiles(dir, sources)
-      if (added.length) await refresh()
-    } catch (err) {
-      showError(err)
-    }
-  }
-
-  const treeContextMenu = (node: FileNode | null, x: number, y: number) => {
-    const dir = node ? (node.type === 'dir' ? node.path : parentDir(node.path)) : ''
-    const items: MenuItem[] = []
-    if (node?.type === 'file' && node.path.endsWith('.tex') && node.path !== info.settings.mainFile) {
-      items.push({ label: 'Set as main document', onSelect: () => void saveProjectSettings({ ...info.settings, mainFile: node.path }) })
-    }
-    items.push(
-      { label: 'New file…', onSelect: () => newFile(dir), separatorBefore: items.length > 0 },
-      { label: 'New folder…', onSelect: () => newFolder(dir) },
-      { label: 'Upload files…', onSelect: () => void upload(dir) }
-    )
-    if (node) {
       items.push(
-        { label: 'Rename…', onSelect: () => rename(node), separatorBefore: true },
-        { label: 'Show in Finder', onSelect: () => void api.revealInFinder(node.path) },
-        { label: 'Delete…', onSelect: () => remove(node), danger: true, separatorBefore: true }
+        { label: 'New file…', onSelect: () => newFile(dir), separatorBefore: items.length > 0 },
+        { label: 'New folder…', onSelect: () => newFolder(dir) },
+        { label: 'Upload files…', onSelect: () => void upload(dir) }
       )
-    }
-    setMenu({ x, y, items })
-  }
+      if (node) {
+        items.push(
+          { label: 'Rename…', onSelect: () => rename(node), separatorBefore: true },
+          { label: 'Show in Finder', onSelect: () => void api.revealInFinder(node.path) },
+          { label: 'Delete…', onSelect: () => remove(node), danger: true, separatorBefore: true }
+        )
+      }
+      setMenu({ x, y, items })
+    },
+    [info.settings, newFile, newFolder, remove, rename, saveProjectSettings, upload]
+  )
+
+  const tabContextMenu = useCallback(
+    (path: string, x: number, y: number) => {
+      const others = tabsRef.current.filter((t) => t !== path)
+      setMenu({
+        x,
+        y,
+        items: [
+          { label: 'Close', onSelect: () => void closeTabs([path]) },
+          { label: 'Close Others', disabled: others.length === 0, onSelect: () => void closeTabs(others) },
+          { label: 'Close All', onSelect: () => void closeTabs([...tabsRef.current]) },
+          {
+            label: 'Copy Relative Path',
+            separatorBefore: true,
+            onSelect: () => {
+              void navigator.clipboard.writeText(path)
+              notify(`Copied ${path}`)
+            }
+          },
+          { label: 'Show in Finder', onSelect: () => void api.revealInFinder(path) }
+        ]
+      })
+    },
+    [closeTabs, notify]
+  )
 
   const editorContextMenu = async (pos: number, x: number, y: number) => {
     const view = manager.view
     const items: MenuItem[] = []
+    const curPath = activeRef.current
+    const isLatexFile = !!curPath && LATEX_EXT.test(curPath)
     const pref = getPrefs().spellLanguage
-    const lang = pref === 'auto' ? (spellLangs.current.get(activeRef.current ?? '') ?? null) : pref
-    const typo = getPrefs().spellCheck && activeRef.current?.endsWith('.tex') ? misspelledWordAt(view, pos, lang) : null
+    const lang = pref === 'auto' ? (spellLangs.current.get(curPath ?? '') ?? preambleCtxRef.current.language ?? null) : pref
+    const typo = getPrefs().spellCheck && isLatexFile ? misspelledWordAt(view, pos, lang) : null
     const suggestions = typo ? (await api.spellSuggest(typo.word, lang).catch(() => [])).slice(0, 6) : []
     if (typo) {
       for (const s of suggestions) {
@@ -574,7 +806,7 @@ export function Workspace({ initial, onLeave }: Props) {
         }
       }
     )
-    if (activeRef.current?.endsWith('.tex')) {
+    if (curPath?.endsWith('.tex')) {
       items.push({ label: 'Show in PDF', separatorBefore: true, onSelect: () => void syncToPdf() })
       if (texlabRef.current?.active) {
         items.push(
@@ -591,7 +823,11 @@ export function Workspace({ initial, onLeave }: Props) {
     compile: () => void compile(),
     scheduleAutosave: () => {
       window.clearTimeout(autosaveTimer.current)
-      autosaveTimer.current = window.setTimeout(() => void (getPrefs().autoCompile ? compile() : saveAll()), AUTOSAVE_MS)
+      autosaveTimer.current = window.setTimeout(() => void saveAll(), AUTOSAVE_MS)
+      if (getPrefs().autoCompile) {
+        window.clearTimeout(autocompileTimer.current)
+        autocompileTimer.current = window.setTimeout(() => void compile(), AUTOCOMPILE_MS)
+      }
     },
     syncToPdf: () => void syncToPdf(),
     contextMenu: (pos, x, y) => void editorContextMenu(pos, x, y),
@@ -599,7 +835,7 @@ export function Workspace({ initial, onLeave }: Props) {
       window.clearTimeout(outlineTimer.current)
       outlineTimer.current = window.setTimeout(() => {
         const path = activeRef.current
-        setOutline(path?.endsWith('.tex') ? findOutline(manager.content(path) ?? '') : [])
+        setFileOutline(path?.endsWith('.tex') ? findOutline(manager.content(path) ?? '') : [])
       }, 300)
     }
   }
@@ -607,11 +843,12 @@ export function Workspace({ initial, onLeave }: Props) {
   // ---- Lifecycle -------------------------------------------------------------------------
 
   useEffect(() => {
-    if (getPrefs().editorMode === 'visual') manager.setVisual(true, images)
-    api
-      .readFile(initial.settings.mainFile)
-      .then((text) => (graphicsPaths.current = parseVisual(text).graphicsPaths))
-      .catch(() => {})
+    if (getPrefs().editorMode === 'visual') {
+      manager.setVisual(true, images, () => preambleCtxRef.current.macros)
+    }
+    void refreshPreamble()
+    void refreshProjectOutline()
+
     // Restore the tabs from the last session, or start with the main document.
     const saved = load<string[]>(`tabs:${initial.root}`, []).filter((t) => treeHas(initial.tree, t))
     const activeSaved = load<string | null>(`active:${initial.root}`, null)
@@ -622,6 +859,8 @@ export function Workspace({ initial, onLeave }: Props) {
       if (first) await openFile(first)
     })()
     void compile()
+
+    const unsubStage = api.onCompileStage((e) => setCompileStage(e.stage))
 
     const texlab = new TexlabClient(
       initial.root,
@@ -642,26 +881,42 @@ export function Workspace({ initial, onLeave }: Props) {
       if (status.available) manager.setLanguageServer((path) => texlab.extensionFor(`${initial.root}/${path}`))
       else void refreshSymbols()
     })
+
     return () => {
+      unsubStage()
+      window.clearTimeout(autosaveTimer.current)
+      window.clearTimeout(autocompileTimer.current)
+      window.clearTimeout(outlineTimer.current)
+      window.clearTimeout(toastTimer.current)
+      clearImageCache()
       texlab.stop()
       manager.setLanguageServer(null)
+      manager.destroy()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
     actions.current.outlineChanged()
-    // Detect the language of a newly opened document once, for spell checking.
-    if (active?.endsWith('.tex') && !spellLangs.current.has(active) && getPrefs().spellLanguage === 'auto') {
-      const content = manager.content(active) ?? ''
-      const sample = proseSample(content)
-      // A language the document declares (babel, polyglossia) beats guessing from its text.
-      const declared = documentLanguage(content)
-      ;(declared ? Promise.resolve(declared) : api.spellDetect(sample).catch(() => null))
-        .then((lang) => {
-          spellLangs.current.set(active, declared ?? (sample.split(' ').length >= 5 ? lang : null))
-          if (activeRef.current === active) manager.refreshSpelling()
+    // Detect the language of a newly opened LaTeX document once, falling back to project preamble language.
+    if (active && LATEX_EXT.test(active)) {
+      if (spellLangs.current.has(active)) {
+        setActiveSpellLang(spellLangs.current.get(active))
+      } else if (getPrefs().spellLanguage === 'auto') {
+        const content = manager.content(active) ?? ''
+        const sample = proseSample(content)
+        const declared = documentLanguage(content) ?? preambleCtxRef.current.language
+        ;(declared ? Promise.resolve(declared) : api.spellDetect(sample).catch(() => null)).then((lang) => {
+          const picked = declared ?? (sample.split(' ').length >= 5 ? lang : null)
+          spellLangs.current.set(active, picked)
+          if (activeRef.current === active) {
+            setActiveSpellLang(picked)
+            manager.refreshSpelling()
+          }
         })
+      }
+    } else {
+      setActiveSpellLang(null)
     }
   }, [active, manager])
 
@@ -670,37 +925,56 @@ export function Workspace({ initial, onLeave }: Props) {
     save(`active:${info.root}`, active)
   }, [info.root, tabs, active])
 
+  useEffect(() => save('sidebarVisible', sidebarVisible), [sidebarVisible])
   useEffect(() => save('sidebarWidth', sidebarW), [sidebarW])
   useEffect(() => save('editorFraction', editorFrac), [editorFrac])
   useEffect(() => save('sidebarTab', sidebarTab), [sidebarTab])
   useEffect(() => save('outlineOpen', outlineOpen), [outlineOpen])
 
+  // External file changes: never clobber dirty buffers; surface a conflict banner instead.
   useEffect(
     () =>
       api.onFsChange(async (e) => {
-        // Figures may have been replaced; reload them next time they are shown.
-        imageCache.current.clear()
+        clearImageCache()
+        const handleDiskFile = async (path: string) => {
+          if (!manager.has(path)) return
+          const content = await api.readFile(path).catch(() => null)
+          if (content === null) return
+          const status = manager.reloadFromDisk(path, content)
+          if (status === 'conflict') {
+            setConflicted((prev) => {
+              if (prev.has(path)) return prev
+              const next = new Set(prev)
+              next.add(path)
+              return next
+            })
+          }
+        }
+
         if (e.kind === 'file') {
-          if (manager.has(e.path)) manager.reloadFromDisk(e.path, await api.readFile(e.path).catch(() => ''))
+          await handleDiskFile(e.path)
+          if (preambleCtxRef.current.files.includes(e.path)) void refreshPreamble()
+          void refreshProjectOutline()
           setGitRefresh((n) => n + 1)
           return
         }
         const next = await refresh()
         setGitRefresh((n) => n + 1)
         void refreshSymbols()
+        void refreshProjectOutline()
+        void refreshPreamble()
         // Editors that save atomically only produce "rename" events, so re-read open files too.
         const gone: string[] = []
         for (const t of tabsRef.current) {
           if (!treeHas(next.tree, t)) {
             if (!manager.isDirty(t)) gone.push(t)
           } else if (manager.has(t)) {
-            const content = await api.readFile(t).catch(() => null)
-            if (content !== null) manager.reloadFromDisk(t, content)
+            await handleDiskFile(t)
           }
         }
         if (gone.length) await closeTabs(gone, { save: false })
       }),
-    [closeTabs, manager, refresh, refreshSymbols]
+    [clearImageCache, closeTabs, manager, refresh, refreshPreamble, refreshProjectOutline, refreshSymbols]
   )
 
   const exportPdf = useCallback(async () => {
@@ -716,9 +990,40 @@ export function Workspace({ initial, onLeave }: Props) {
     () =>
       api.onMenu((cmd: MenuCommand) => {
         switch (cmd) {
-          case 'compile':
+          case 'compile': {
+            // Do not hijack Cmd+Enter when typing a Git commit message.
+            if (document.activeElement?.classList.contains('git-message')) {
+              const btn = document.querySelector<HTMLButtonElement>('[data-git-commit="true"]')
+              btn?.click()
+              return
+            }
+            void compile()
+            break
+          }
           case 'save':
             void compile()
+            break
+          case 'close-tab':
+            if (activeRef.current) void closeTabs([activeRef.current])
+            break
+          case 'quick-open':
+            setQuickOpen(true)
+            break
+          case 'toggle-sidebar':
+            setSidebarVisible((v) => !v)
+            break
+          case 'toggle-visual':
+            setEditorMode(getPrefs().editorMode === 'visual' ? 'code' : 'visual')
+            break
+          case 'next-error':
+            jumpNextError(1)
+            break
+          case 'prev-error':
+            jumpNextError(-1)
+            break
+          case 'pdf-search':
+            setShowLogs(false)
+            setPdfSearchSeq((n) => n + 1)
             break
           case 'new-file':
             newFile(active ? parentDir(active) : '')
@@ -730,14 +1035,17 @@ export function Workspace({ initial, onLeave }: Props) {
             setShowLogs((v) => !v)
             break
           case 'toggle-outline':
+            setSidebarVisible(true)
             setSidebarTab('files')
             setOutlineOpen((v) => !v)
             break
           case 'search':
+            setSidebarVisible(true)
             setSidebarTab('search')
             setSearchFocus((n) => n + 1)
             break
           case 'git':
+            setSidebarVisible(true)
             setSidebarTab('git')
             break
           case 'word-count':
@@ -765,21 +1073,47 @@ export function Workspace({ initial, onLeave }: Props) {
             break
         }
       }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [active, compile, leave, exportPdf, syncToPdf]
+    [active, closeTabs, compile, exportPdf, jumpNextError, leave, newFile, saveAll, setEditorMode, syncToPdf]
   )
 
+  // Window keyboard shortcuts: tab cycling (Ctrl+Tab, Cmd+Shift+[/]) & Alt+V visual toggle.
   useEffect(() => {
-    // Flush pending edits before the window closes.
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (manager.dirtyPaths().length === 0) return
-      e.preventDefault()
-      e.returnValue = false
-      void saveAll().then(() => window.close())
+    const onKeyDown = (e: KeyboardEvent) => {
+      const list = tabsRef.current
+      if (e.ctrlKey && e.key === 'Tab' && list.length > 1) {
+        e.preventDefault()
+        const idx = activeRef.current ? list.indexOf(activeRef.current) : 0
+        const next = list[(idx + (e.shiftKey ? -1 : 1) + list.length) % list.length]
+        void openFile(next)
+        return
+      }
+      if (e.metaKey && e.shiftKey && (e.key === '[' || e.key === ']' || e.key === '{' || e.key === '}') && list.length > 1) {
+        e.preventDefault()
+        const dir = e.key === '[' || e.key === '{' ? -1 : 1
+        const idx = activeRef.current ? list.indexOf(activeRef.current) : 0
+        const next = list[(idx + dir + list.length) % list.length]
+        void openFile(next)
+        return
+      }
+      if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyV') {
+        const tag = (document.activeElement as HTMLElement | null)?.tagName
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return
+        e.preventDefault()
+        setEditorMode(getPrefs().editorMode === 'visual' ? 'code' : 'visual')
+      }
     }
-    window.addEventListener('beforeunload', onBeforeUnload)
-    return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [manager, saveAll])
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [openFile, setEditorMode])
+
+  // Clean main-process close flush handshake (does not break Cmd+R reload).
+  useEffect(
+    () =>
+      api.onCloseRequest(() => {
+        void saveAll().finally(() => api.confirmClose())
+      }),
+    [saveAll]
+  )
 
   // ---- Layout ------------------------------------------------------------------------------
 
@@ -792,11 +1126,25 @@ export function Workspace({ initial, onLeave }: Props) {
     (x: number) => {
       const rect = bodyRef.current?.getBoundingClientRect()
       if (!rect) return
-      const avail = rect.width - sidebarW - SPLITTER_W * 2
-      setEditorFrac(Math.min(0.85, Math.max(0.15, (x - rect.left - sidebarW - SPLITTER_W) / avail)))
+      const offset = sidebarVisible ? sidebarW + SPLITTER_W : 0
+      const avail = rect.width - offset - SPLITTER_W
+      setEditorFrac(Math.min(0.85, Math.max(0.15, (x - rect.left - offset) / avail)))
     },
-    [sidebarW]
+    [sidebarVisible, sidebarW]
   )
+
+  const figureImages = useMemo(
+    () => allFiles.filter((f) => FIGURE_EXT.test(f)).map((f) => relativeTo(mainDir, f)),
+    [allFiles, mainDir]
+  )
+
+  const handleUploadImage = useCallback(async () => {
+    const dir = hasDir(treeRef.current, 'figures') ? 'figures' : mainDirRef.current
+    const added = await api.importFiles(dir).catch((err) => (showError(err), [] as string[]))
+    if (!added.length) return null
+    await refresh()
+    return relativeTo(mainDirRef.current, added[0])
+  }, [refresh, showError])
 
   const sidebarButton = (tab: SidebarTab, Icon: typeof FilesIcon, title: string) => (
     <button
@@ -813,12 +1161,19 @@ export function Workspace({ initial, onLeave }: Props) {
     </button>
   )
 
+  const gridTemplateColumns = sidebarVisible
+    ? `${sidebarW}px ${SPLITTER_W}px ${editorFrac}fr ${SPLITTER_W}px ${1 - editorFrac}fr`
+    : `${editorFrac}fr ${SPLITTER_W}px ${1 - editorFrac}fr`
+
   return (
     <div className="workspace">
       <header className="titlebar">
         <div className="titlebar-left">
           <button className="titlebar-btn" title="All projects" onClick={() => void leave('home')}>
             <HomeIcon size={16} />
+          </button>
+          <button className={`titlebar-btn${sidebarVisible ? ' active' : ''}`} title="Toggle sidebar (⌘\)" onClick={() => setSidebarVisible((v) => !v)}>
+            <SidebarIcon size={16} />
           </button>
           <button className="titlebar-btn" title="Settings (⌘,)" onClick={() => setSettingsOpen(true)}>
             <SettingsIcon size={16} />
@@ -827,7 +1182,7 @@ export function Workspace({ initial, onLeave }: Props) {
             <TextIcon size={16} />
           </button>
         </div>
-        <div className="titlebar-title">
+        <div className="titlebar-title" onClick={() => setQuickOpen(true)} title="Quick Open (⌘P)" style={{ cursor: 'pointer' }}>
           <LeafIcon size={15} />
           <span>{info.name}</span>
         </div>
@@ -838,99 +1193,145 @@ export function Workspace({ initial, onLeave }: Props) {
         </div>
       </header>
 
-      <div className="workspace-body" ref={bodyRef} style={{ gridTemplateColumns: `${sidebarW}px ${SPLITTER_W}px ${editorFrac}fr ${SPLITTER_W}px ${1 - editorFrac}fr` }}>
-        <aside className="sidebar">
-          <nav className="sidebar-tabs">
-            {sidebarButton('files', FilesIcon, 'Files and outline')}
-            {sidebarButton('search', SearchIcon, 'Search project (⇧⌘F)')}
-            {sidebarButton('git', GitIcon, 'Source control (⇧⌘G)')}
-          </nav>
-          <div className="sidebar-content" style={{ display: sidebarTab === 'files' ? 'flex' : 'none' }}>
-            <FileTree
-              tree={info.tree}
-              activePath={active}
-              mainFile={info.settings.mainFile}
-              dirty={dirty}
-              onOpen={(p) => void openFile(p)}
-              onContextMenu={treeContextMenu}
-              onNewFile={newFile}
-              onNewFolder={newFolder}
-              onUpload={(d) => void upload(d)}
-              onMove={(from, toDir) => void movePath(from, joinPath(toDir, from.split('/').pop()!)).catch(showError)}
-              onDropExternal={(d, files) => void dropExternal(d, files)}
-            />
-            <Outline items={outline} currentLine={cursorLine} open={outlineOpen} onToggle={() => setOutlineOpen((v) => !v)} onJump={(line) => manager.goToLine(line)} />
-          </div>
-          {sidebarTab === 'search' && (
-            <div className="sidebar-content">
-              <SearchPanel
-                focusSeq={searchFocus}
-                beforeSearch={saveAll}
-                onOpenMatch={(file, line, column, length) => void openAt(file, line, column, length)}
-                onReplaced={async (files) => {
-                  for (const f of files) if (manager.has(f)) manager.reloadFromDisk(f, await api.readFile(f))
-                  notify(`Replaced in ${files.length} file${files.length === 1 ? '' : 's'}.`)
-                }}
-                confirmReplace={(count, files, run) =>
-                  setConfirm({
-                    title: 'Replace all',
-                    message: (
-                      <p>
-                        Replace {count} match{count === 1 ? '' : 'es'} in {files} file{files === 1 ? '' : 's'}? Use git or Undo in each file to revert.
-                      </p>
-                    ),
-                    confirmLabel: 'Replace all',
-                    onConfirm: run
-                  })
-                }
-              />
-            </div>
-          )}
-          {sidebarTab === 'git' && (
-            <div className="sidebar-content">
-              <GitPanel refreshSeq={gitRefresh} beforeCommit={saveAll} onShowDiff={setDiffPath} onNotify={notify} />
-            </div>
-          )}
-        </aside>
-        <Splitter onDrag={dragSidebar} onDoubleClick={() => setSidebarW(240)} />
+      <div className="workspace-body" ref={bodyRef} style={{ gridTemplateColumns }}>
+        {sidebarVisible && (
+          <>
+            <aside className="sidebar">
+              <nav className="sidebar-tabs">
+                {sidebarButton('files', FilesIcon, 'Files and outline')}
+                {sidebarButton('search', SearchIcon, 'Search project (⇧⌘F)')}
+                {sidebarButton('git', GitIcon, 'Source control (⇧⌘G)')}
+              </nav>
+              <div className="sidebar-content" style={{ display: sidebarTab === 'files' ? 'flex' : 'none' }}>
+                <FileTree
+                  tree={info.tree}
+                  activePath={active}
+                  mainFile={info.settings.mainFile}
+                  dirty={dirty}
+                  onOpen={(p) => void openFile(p)}
+                  onContextMenu={treeContextMenu}
+                  onNewFile={newFile}
+                  onNewFolder={newFolder}
+                  onUpload={(d) => void upload(d)}
+                  onMove={(from, toDir) => void movePath(from, joinPath(toDir, from.split('/').pop()!)).catch(showError)}
+                  onDropExternal={(d, files) => void dropExternal(d, files)}
+                />
+                <Outline
+                  manager={manager}
+                  activeFile={active}
+                  fileItems={fileOutline}
+                  projectItems={projectOutlineItems}
+                  open={outlineOpen}
+                  onToggle={() => setOutlineOpen((v) => !v)}
+                  onJump={(file, line) => void openAt(file, line)}
+                />
+              </div>
+              {sidebarTab === 'search' && (
+                <div className="sidebar-content">
+                  <SearchPanel
+                    focusSeq={searchFocus}
+                    getDirtyOverrides={() => manager.dirtyContents()}
+                    beforeReplace={saveAll}
+                    onOpenMatch={(file, line, column, length) => void openAt(file, line, column, length)}
+                    onReplaced={async (files) => {
+                      for (const f of files) {
+                        if (manager.has(f)) {
+                          const fresh = await api.readFile(f).catch(() => null)
+                          if (fresh !== null) manager.forceReloadFromDisk(f, fresh)
+                        }
+                      }
+                      notify(`Replaced in ${files.length} file${files.length === 1 ? '' : 's'}.`)
+                    }}
+                    confirmReplace={(count, files, run) =>
+                      setConfirm({
+                        title: 'Replace all',
+                        message: (
+                          <p>
+                            Replace {count} match{count === 1 ? '' : 'es'} in {files} file{files === 1 ? '' : 's'}? Use git or Undo in each file to revert.
+                          </p>
+                        ),
+                        confirmLabel: 'Replace all',
+                        onConfirm: run
+                      })
+                    }
+                  />
+                </div>
+              )}
+              {sidebarTab === 'git' && (
+                <div className="sidebar-content">
+                  <GitPanel
+                    refreshSeq={gitRefresh}
+                    beforeCommit={saveAll}
+                    onShowDiff={setDiffPath}
+                    onNotify={notify}
+                    onConfirmDiscard={(path, run) =>
+                      setConfirm({
+                        title: 'Discard changes',
+                        message: (
+                          <p>
+                            Discard all uncommitted changes in <b>{path}</b>? Untracked files are moved to Trash; tracked edits are reverted to HEAD.
+                          </p>
+                        ),
+                        confirmLabel: 'Discard',
+                        danger: true,
+                        onConfirm: run
+                      })
+                    }
+                    onDiscarded={async (path) => {
+                      if (manager.has(path)) {
+                        const fresh = await api.readFile(path).catch(() => null)
+                        if (fresh !== null) manager.forceReloadFromDisk(path, fresh)
+                        else await closeTabs([path], { save: false })
+                      }
+                      await refresh()
+                    }}
+                  />
+                </div>
+              )}
+            </aside>
+            <Splitter onDrag={dragSidebar} onDoubleClick={() => setSidebarW(240)} />
+          </>
+        )}
         <EditorPane
           manager={manager}
           tabs={tabs}
           active={active}
           dirty={dirty}
+          conflicted={conflicted}
           onSelect={(p) => void openFile(p)}
           onClose={(p) => void closeTabs([p])}
+          onTabContextMenu={tabContextMenu}
+          onResolveConflict={(p, action) => void resolveConflict(p, action)}
           onReveal={(p) => void api.revealInFinder(p)}
           toolbar={
             <EditorToolbar
-              view={manager.view}
+              manager={manager}
               mode={prefs.editorMode}
-              cursorLine={cursorLine}
-              images={filesRef.current.filter((f) => FIGURE_EXT.test(f)).map((f) => relativeTo(mainDirRef.current, f))}
+              images={figureImages}
               onModeChange={setEditorMode}
-              onUploadImage={async () => {
-                const dir = filesRef.current.some((f) => f.startsWith('figures/')) ? 'figures' : mainDirRef.current
-                const added = await api.importFiles(dir).catch((err) => (showError(err), [] as string[]))
-                if (!added.length) return null
-                await refresh()
-                return relativeTo(mainDirRef.current, added[0])
-              }}
+              onUploadImage={handleUploadImage}
             />
           }
         />
         <Splitter onDrag={dragEditor} onDoubleClick={() => setEditorFrac(0.5)} />
         <PdfPane
-          pdf={pdf}
+          pdfUrl={pdfUrl}
           compiling={compiling}
+          compileStage={compileStage}
           result={result}
           showLogs={showLogs}
           zoomRequest={zoomRequest}
           syncRequest={syncRequest}
+          pdfSearchSeq={pdfSearchSeq}
           compiler={info.settings.compiler}
+          draftMode={Boolean(info.settings.draftMode)}
+          compileTargetMode={info.settings.compileTargetMode ?? 'auto'}
           onCompile={() => void compile()}
           onStop={() => void api.stopCompile()}
           onClearCache={() => void clearCache()}
           onSetCompiler={(c: Compiler) => void saveProjectSettings({ ...info.settings, compiler: c })}
+          onToggleDraft={(draftMode: boolean) => void saveProjectSettings({ ...info.settings, draftMode })}
+          onSetTargetMode={(compileTargetMode: CompileTargetMode) => void saveProjectSettings({ ...info.settings, compileTargetMode })}
           onToggleLogs={() => setShowLogs((v) => !v)}
           onJump={jumpTo}
           onOpenExternal={() => void api.openPdfExternally().catch(showError)}
@@ -939,9 +1340,32 @@ export function Workspace({ initial, onLeave }: Props) {
         />
       </div>
 
+      <StatusBar
+        manager={manager}
+        compiler={info.settings.compiler}
+        draftMode={Boolean(info.settings.draftMode)}
+        shellEscape={Boolean(info.settings.shellEscape)}
+        lspStatus={lspStatus}
+        spellLang={activeSpellLang}
+        compiling={compiling}
+        compileStage={compileStage}
+        result={result}
+        onOpenWordCount={() => void saveAll().then(() => setWordCountOpen(true))}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onToggleLogs={() => setShowLogs((v) => !v)}
+      />
+
       {prompt && <PromptDialog req={prompt} onClose={() => setPrompt(null)} />}
       {confirm && <ConfirmDialog req={confirm} onClose={() => setConfirm(null)} />}
       {menu && <ContextMenu req={menu} onClose={() => setMenu(null)} />}
+      {quickOpen && (
+        <QuickOpen
+          files={allFiles}
+          outline={projectOutlineItems}
+          onSelect={(file, line) => void openAt(file, line)}
+          onClose={() => setQuickOpen(false)}
+        />
+      )}
       {settingsOpen && (
         <SettingsDialog settings={info.settings} texFiles={info.texFiles} lspStatus={lspStatus} onSave={saveAllSettings} onClose={() => setSettingsOpen(false)} />
       )}

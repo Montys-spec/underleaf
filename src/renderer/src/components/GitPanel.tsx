@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
-import type { GitStatus } from '@shared/types'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { GitChange, GitStatus } from '@shared/types'
+import { usePrefs } from '../prefs'
 import { errorMessage } from './Dialogs'
-import { DownIcon, RefreshIcon, UpIcon } from './icons'
+import { DiscardIcon, DownIcon, MinusIcon, PlusIcon, RefreshIcon, UpIcon } from './icons'
 
 const STATUS_LABEL: Record<string, { label: string; cls: string }> = {
   M: { label: 'M', cls: 'modified' },
@@ -11,8 +12,7 @@ const STATUS_LABEL: Record<string, { label: string; cls: string }> = {
   '?': { label: 'U', cls: 'added' }
 }
 
-function describe(status: string) {
-  const code = status.trim()[0] ?? 'M'
+function describeCode(code: string) {
   return STATUS_LABEL[code] ?? { label: code, cls: 'modified' }
 }
 
@@ -29,14 +29,18 @@ interface Props {
   beforeCommit: () => Promise<void>
   onShowDiff: (path: string) => void
   onNotify: (message: string) => void
+  onConfirmDiscard: (path: string, run: () => Promise<void>) => void
+  onDiscarded: (path: string) => Promise<void>
 }
 
-/** A small source-control view: changed files, commit everything, push/pull, history. */
-export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify }: Props) {
+/** Source-control view: per-file stage/unstage/discard, commit, push/pull, history. */
+export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onConfirmDiscard, onDiscarded }: Props) {
+  const prefs = usePrefs()
   const [status, setStatus] = useState<GitStatus | null>(null)
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const commitBtnRef = useRef<HTMLButtonElement>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -65,7 +69,27 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify }: Pro
     }
   }
 
-  if (!status) return <div className="git-panel"><div className="pane-header"><span className="pane-title">Source control</span></div></div>
+  if (!status) {
+    return (
+      <div className="git-panel">
+        <div className="pane-header">
+          <span className="pane-title">Source control</span>
+        </div>
+      </div>
+    )
+  }
+
+  const staged: GitChange[] = status.changes.filter((c) => c.status[0] !== ' ' && c.status[0] !== '?')
+  const unstaged: GitChange[] = status.changes.filter((c) => c.status[1] !== ' ' || c.status === '??')
+  const hasGeneratedPdf = prefs.savePdf && status.changes.some((c) => c.path.toLowerCase().endsWith('.pdf'))
+
+  const commitCount = staged.length > 0 ? staged.length : status.changes.length
+  const commitLabel =
+    busy === 'commit'
+      ? 'Committing…'
+      : staged.length > 0
+        ? `Commit ${staged.length} staged`
+        : `Commit ${commitCount} change${commitCount === 1 ? '' : 's'}`
 
   return (
     <div className="git-panel">
@@ -112,11 +136,17 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify }: Pro
             value={message}
             onChange={(e) => setMessage(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && e.metaKey) (e.currentTarget.nextElementSibling as HTMLButtonElement | null)?.click()
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault()
+                e.stopPropagation()
+                commitBtnRef.current?.click()
+              }
             }}
             rows={3}
           />
           <button
+            ref={commitBtnRef}
+            data-git-commit="true"
             className="btn btn-primary git-commit"
             disabled={!!busy || status.changes.length === 0 || !message.trim()}
             onClick={() =>
@@ -130,23 +160,93 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify }: Pro
                 'Changes committed.'
               )
             }
-            title="Commit all changes (⌘↵)"
+            title={staged.length > 0 ? 'Commit staged changes (⌘↵)' : 'Commit all changes (⌘↵)'}
           >
-            {busy === 'commit' ? 'Committing…' : `Commit ${status.changes.length} change${status.changes.length === 1 ? '' : 's'}`}
+            {commitLabel}
           </button>
           {error && <p className="form-error">{error}</p>}
 
-          <h4 className="git-heading">Changes</h4>
-          {status.changes.length === 0 && <p className="panel-muted">No uncommitted changes.</p>}
+          {hasGeneratedPdf && (
+            <div className="git-tip">
+              <span>Generated PDFs are tracked by Git while “Save PDF” is on.</span>
+              <button
+                className="btn btn-small"
+                disabled={!!busy}
+                onClick={() => act('ignore', () => window.underleaf.gitIgnorePattern('*.pdf'), 'Added *.pdf to .gitignore.')}
+              >
+                Ignore *.pdf
+              </button>
+            </div>
+          )}
+
+          {staged.length > 0 && (
+            <>
+              <h4 className="git-heading">Staged ({staged.length})</h4>
+              <ul className="git-changes">
+                {staged.map((c) => {
+                  const d = describeCode(c.status[0])
+                  return (
+                    <li key={`staged:${c.path}`} className="git-change-row">
+                      <button className="git-change-main" onClick={() => onShowDiff(c.path)} title={`Show diff for ${c.path}`}>
+                        <span className="git-path">{c.path}</span>
+                      </button>
+                      <button
+                        className="icon-btn git-row-btn"
+                        title="Unstage file"
+                        disabled={!!busy}
+                        onClick={() => act('unstage', () => window.underleaf.gitUnstage(c.path))}
+                      >
+                        <MinusIcon size={13} />
+                      </button>
+                      <span className={`git-status ${d.cls}`}>{d.label}</span>
+                    </li>
+                  )
+                })}
+              </ul>
+            </>
+          )}
+
+          <h4 className="git-heading">Changes{unstaged.length > 0 ? ` (${unstaged.length})` : ''}</h4>
+          {unstaged.length === 0 && staged.length === 0 && <p className="panel-muted">No uncommitted changes.</p>}
+          {unstaged.length === 0 && staged.length > 0 && <p className="panel-muted">All changes are staged.</p>}
           <ul className="git-changes">
-            {status.changes.map((c) => {
-              const d = describe(c.status)
+            {unstaged.map((c) => {
+              const code = c.status === '??' ? '?' : c.status[1]
+              const d = describeCode(code)
               return (
-                <li key={c.path}>
-                  <button onClick={() => onShowDiff(c.path)} title="Show changes">
+                <li key={`unstaged:${c.path}`} className="git-change-row">
+                  <button className="git-change-main" onClick={() => onShowDiff(c.path)} title={`Show diff for ${c.path}`}>
                     <span className="git-path">{c.path}</span>
-                    <span className={`git-status ${d.cls}`}>{d.label}</span>
                   </button>
+                  <button
+                    className="icon-btn git-row-btn"
+                    title="Discard changes"
+                    disabled={!!busy}
+                    onClick={() =>
+                      onConfirmDiscard(c.path, async () => {
+                        await act('discard', async () => {
+                          await window.underleaf.gitDiscard(c.path)
+                          await onDiscarded(c.path)
+                        }, `Discarded ${c.path}.`)
+                      })
+                    }
+                  >
+                    <DiscardIcon size={13} />
+                  </button>
+                  <button
+                    className="icon-btn git-row-btn"
+                    title="Stage file"
+                    disabled={!!busy}
+                    onClick={() =>
+                      act('stage', async () => {
+                        await beforeCommit()
+                        await window.underleaf.gitStage(c.path)
+                      })
+                    }
+                  >
+                    <PlusIcon size={13} />
+                  </button>
+                  <span className={`git-status ${d.cls}`}>{d.label}</span>
                 </li>
               )
             })}

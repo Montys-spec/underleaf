@@ -45,6 +45,11 @@ export default function App() {
     [project, run]
   )
 
+  useEffect(() => {
+    if (project) return
+    return api.onCloseRequest(() => api.confirmClose())
+  }, [project])
+
   const leave = useCallback(
     async (next: 'home' | 'open' | 'new') => {
       if (next === 'open' && !(await run(() => api.openProjectDialog()))) return

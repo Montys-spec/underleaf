@@ -1,10 +1,10 @@
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, type CompletionSource } from '@codemirror/autocomplete'
 import { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment } from '@codemirror/commands'
-import { bracketMatching, foldGutter, foldKeymap, HighlightStyle, indentOnInput, StreamLanguage, syntaxHighlighting } from '@codemirror/language'
+import { bracketMatching, foldGutter, foldKeymap, foldService, HighlightStyle, indentOnInput, StreamLanguage, syntaxHighlighting } from '@codemirror/language'
 import { stex } from '@codemirror/legacy-modes/mode/stex'
 import { lintGutter } from '@codemirror/lint'
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
-import { EditorSelection, type Extension } from '@codemirror/state'
+import { EditorSelection, type EditorState, type Extension } from '@codemirror/state'
 import {
   crosshairCursor,
   drawSelection,
@@ -19,15 +19,64 @@ import {
   type Command
 } from '@codemirror/view'
 import { tags as t } from '@lezer/highlight'
+import { findLatexFoldEndLine, stripComment } from '@shared/texScan'
+import { toggleCommand } from './commands'
 import { spellChecker, type LanguageGetter } from './spell'
 
 export const latexLanguage = StreamLanguage.define(stex)
+
+/** Lightweight BibTeX syntax highlighter for `.bib` files. */
+export const bibtexLanguage = StreamLanguage.define<{ inString: boolean; braceDepth: number }>({
+  startState: () => ({ inString: false, braceDepth: 0 }),
+  token(stream, state) {
+    if (stream.eatSpace()) return null
+    if (stream.peek() === '%' && !state.inString) {
+      stream.skipToEnd()
+      return 'comment'
+    }
+    if (state.inString) {
+      while (!stream.eol()) {
+        const ch = stream.next()
+        if (ch === '\\') {
+          stream.next()
+          continue
+        }
+        if (ch === '"') {
+          state.inString = false
+          break
+        }
+      }
+      return 'string'
+    }
+    if (stream.match(/^@[a-zA-Z]+/)) return 'keyword'
+    if (stream.match(/^"([^"\\]|\\.)*"/)) return 'string'
+    if (stream.peek() === '"') {
+      stream.next()
+      state.inString = true
+      return 'string'
+    }
+    if (stream.match(/^[a-zA-Z_][a-zA-Z0-9_-]*(?=\s*=)/)) return 'atom'
+    if (stream.match(/^[0-9]+/)) return 'number'
+    if (stream.match(/^[{}(),=#]/)) {
+      const ch = stream.current()
+      if (ch === '{') state.braceDepth++
+      else if (ch === '}' && state.braceDepth > 0) state.braceDepth--
+      return 'bracket'
+    }
+    if (stream.match(/^\\[a-zA-Z@]+/)) return 'tagName'
+    // Citation key right after `@type{`
+    if (state.braceDepth === 1 && stream.match(/^[^,\s{}"]+?(?=\s*,)/)) return 'tagName'
+    stream.next()
+    return null
+  }
+})
 
 // Colours come from CSS variables so light and dark themes share one definition.
 const latexHighlight = HighlightStyle.define([
   { tag: t.tagName, color: 'var(--hl-command)' },
   { tag: t.keyword, color: 'var(--hl-keyword)' },
   { tag: t.atom, color: 'var(--hl-argument)' },
+  { tag: t.string, color: 'var(--hl-argument)' },
   { tag: t.special(t.variableName), color: 'var(--hl-math)' },
   { tag: t.number, color: 'var(--hl-math)' },
   { tag: t.bracket, color: 'var(--hl-bracket)' },
@@ -35,22 +84,51 @@ const latexHighlight = HighlightStyle.define([
   { tag: t.invalid, color: 'var(--error)' }
 ])
 
-/** Wraps the selection in `\cmd{...}`, or inserts an empty one at the cursor. */
-function wrapWith(cmd: string): Command {
-  return (view) => {
-    view.dispatch(
-      view.state.changeByRange((range) => {
-        const text = view.state.sliceDoc(range.from, range.to)
-        const insert = `\\${cmd}{${text}}`
-        const start = range.from + cmd.length + 2
-        return {
-          changes: { from: range.from, to: range.to, insert },
-          range: range.empty ? EditorSelection.cursor(start) : EditorSelection.range(start, start + text.length)
-        }
-      })
-    )
-    return true
+/** Code folding for LaTeX sections and `\begin{env}...\end{env}` blocks. */
+function latexFold(state: EditorState, lineStart: number, lineEnd: number): { from: number; to: number } | null {
+  const doc = state.doc
+  const line = doc.lineAt(lineStart)
+  const endIdx = findLatexFoldEndLine(doc.lines, (idx) => doc.line(idx + 1).text, line.number - 1)
+  if (endIdx === null) return null
+  const to = doc.line(endIdx + 1).to
+  return to > lineEnd ? { from: lineEnd, to } : null
+}
+
+/** Auto-closes an unclosed `\begin{env}` on Enter, placing the cursor indented inside. */
+const autoCloseEnvironment: Command = (view) => {
+  const { state } = view
+  const sel = state.selection.main
+  if (!sel.empty) return false
+  const line = state.doc.lineAt(sel.head)
+  const before = line.text.slice(0, sel.head - line.from)
+  const after = line.text.slice(sel.head - line.from)
+  if (after.trim() !== '') return false
+  const m = /^(\s*)\\begin\{([A-Za-z*]+)\}(?:\[[^\]]*\])*(?:\{[^}]*\})*\s*$/.exec(before)
+  if (!m) return false
+  const indent = m[1]
+  const env = m[2]
+  if (env === 'document') return false
+
+  // Count net unclosed occurrences of this environment across the document.
+  const escaped = env.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(`\\\\(begin|end)\\{${escaped}\\}`, 'g')
+  let balance = 0
+  for (let ln = 1; ln <= state.doc.lines; ln++) {
+    const code = stripComment(state.doc.line(ln).text)
+    re.lastIndex = 0
+    let tok: RegExpExecArray | null
+    while ((tok = re.exec(code))) balance += tok[1] === 'begin' ? 1 : -1
   }
+  if (balance <= 0) return false
+
+  const bodyPrefix = env === 'itemize' || env === 'enumerate' || env === 'description' ? `${indent}  \\item ` : `${indent}  `
+  const insert = `\n${bodyPrefix}\n${indent}\\end{${env}}`
+  view.dispatch({
+    changes: { from: sel.head, to: sel.head, insert },
+    selection: EditorSelection.cursor(sel.head + 1 + bodyPrefix.length),
+    scrollIntoView: true
+  })
+  return true
 }
 
 const editorTheme = EditorView.theme({
@@ -89,7 +167,17 @@ export interface EditorHooks {
   spellLanguage: LanguageGetter
 }
 
-export function baseExtensions(hooks: EditorHooks, latex: boolean): Extension[] {
+export type EditorSyntax = 'latex' | 'bibtex' | 'plain'
+
+export function baseExtensions(hooks: EditorHooks, syntax: EditorSyntax): Extension[] {
+  const isLatex = syntax === 'latex'
+  // Expose each source as its own slot so CodeMirror merges different `from` offsets
+  // and preserves each source's `validFor` (avoiding redundant texlab IPC calls).
+  const dynamicSlot = (index: number): CompletionSource => (ctx) => {
+    const src = hooks.completionSources()[index]
+    return src ? src(ctx) : null
+  }
+
   return [
     lineNumbers(),
     highlightActiveLineGutter(),
@@ -103,16 +191,7 @@ export function baseExtensions(hooks: EditorHooks, latex: boolean): Extension[] 
     bracketMatching(),
     closeBrackets(),
     autocompletion({
-      override: [(ctx) => {
-        // Ask every source and merge, so texlab results and snippets appear together.
-        const results = hooks.completionSources().map((s) => s(ctx))
-        return Promise.all(results).then((rs) => {
-          const valid = rs.filter((r): r is NonNullable<typeof r> => !!r)
-          if (!valid.length) return null
-          const from = Math.min(...valid.map((r) => r.from))
-          return { from, options: valid.flatMap((r) => (r.from === from ? r.options : [])) }
-        })
-      }],
+      override: [dynamicSlot(0), dynamicSlot(1)],
       icons: false,
       activateOnTypingDelay: 50
     }),
@@ -121,16 +200,18 @@ export function baseExtensions(hooks: EditorHooks, latex: boolean): Extension[] 
     highlightActiveLine(),
     highlightSelectionMatches(),
     EditorView.lineWrapping,
-    ...(latex ? [latexLanguage, spellChecker(hooks.spellEnabled, hooks.spellLanguage)] : []),
+    ...(isLatex ? [latexLanguage, foldService.of(latexFold), spellChecker(hooks.spellEnabled, hooks.spellLanguage)] : []),
+    ...(syntax === 'bibtex' ? [bibtexLanguage] : []),
     syntaxHighlighting(latexHighlight),
     editorTheme,
     keymap.of([
       { key: 'Mod-s', run: () => (hooks.onSave(), true) },
       { key: 'Mod-Enter', run: () => (hooks.onCompile(), true) },
       { key: 'Mod-j', run: () => (hooks.onSyncToPdf(), true) },
-      { key: 'Mod-b', run: wrapWith('textbf') },
-      { key: 'Mod-i', run: wrapWith('textit') },
+      { key: 'Mod-b', run: (v) => (toggleCommand(v, 'textbf'), true) },
+      { key: 'Mod-i', run: (v) => (toggleCommand(v, 'textit'), true) },
       { key: 'Mod-/', run: toggleComment },
+      ...(isLatex ? [{ key: 'Enter', run: autoCloseEnvironment }] : []),
       ...closeBracketsKeymap,
       ...defaultKeymap,
       ...searchKeymap,

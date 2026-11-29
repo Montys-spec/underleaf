@@ -57,6 +57,12 @@ export const TagIcon = icon(<><path d="M3 12V4h8l10 10-8 8z" /><circle cx="7.5" 
 export const QuoteIcon = icon(<><path d="M7 7H4v5h3v-1a4 4 0 0 1-3 4" /><path d="M17 7h-3v5h3v-1a4 4 0 0 1-3 4" /></>)
 export const TableIcon = icon(<><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 10h18M3 15h18M9 4v16M15 4v16" /></>)
 export const LeafIcon = icon(<><path d="M5 19c0-8 5-14 15-15-1 10-7 15-15 15z" /><path d="M5 19 13 11" /></>)
+export const SidebarIcon = icon(<><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></>)
+export const MoonIcon = icon(<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />)
+export const FitPageIcon = icon(<><rect x="5" y="3" width="14" height="18" rx="1.5" /><path d="M9 9h6M9 13h6M9 17h4" /></>)
+export const PlusIcon = icon(<path d="M12 5v14M5 12h14" />)
+export const MinusIcon = icon(<path d="M5 12h14" />)
+export const DiscardIcon = icon(<><path d="M3 7v6h6" /><path d="M21 17a9 9 0 0 0-15-6.7L3 13" /></>)
 
 export function fileIconFor(name: string): (p: IconProps) => ReactElement {
   if (/\.(tex|sty|cls|ltx)$/i.test(name)) return TexIcon
