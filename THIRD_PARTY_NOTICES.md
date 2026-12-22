@@ -16,13 +16,16 @@ official release from https://github.com/latex-lsp/texlab/releases/tag/v5.26.0.
 
 ## Libraries in the app
 
-| Library | License |
-| --- | --- |
-| Electron | MIT |
-| React, React DOM | MIT |
-| CodeMirror 6 (`@codemirror/*`) and Lezer | MIT |
-| PDF.js (`pdfjs-dist`) | Apache-2.0 |
-| KaTeX (math rendering in the Visual Editor) | MIT |
+| Library | License | Full text |
+| --- | --- | --- |
+| Electron, including Chromium and Node.js | MIT and others | `LICENSE.electron.txt`, `LICENSES.chromium.html` in the app's `Contents/Resources` |
+| React, React DOM, scheduler | MIT | `licenses/libraries.txt` |
+| CodeMirror 6 (`@codemirror/*`), Lezer and their helpers (`crelt`, `style-mod`, `w3c-keyname`, `@marijn/find-cluster-break`) | MIT | `licenses/libraries.txt` |
+| Marked (formats texlab's hover text) | MIT, with parts under a BSD-style license | `licenses/libraries.txt` |
+| KaTeX and its fonts (math in the Visual Editor) | MIT | `licenses/libraries.txt` |
+| PDF.js (`pdfjs-dist`) | Apache-2.0 | `licenses/pdfjs-Apache-2.0.txt` |
+
+The `licenses` folder is also inside the app, at `Contents/Resources/licenses`.
 
 Underleaf does not include a TeX distribution. Compiling uses the MacTeX installation on the
 user's computer.

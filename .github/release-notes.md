@@ -1,14 +1,24 @@
-## What's new in 0.4.0
+## What's new in 0.6.0
 
-- **Nicer Visual Editor for letters and CVs.** Font groups like `{\bfseries\large Name}` show bold and at the right size, spacing commands (`\vspace`, `\\`, `\par`) disappear, `\hfill` right-aligns a line, and comments become quiet notes instead of raw code.
-- **Compiles the document you have open** when it's complete on its own, so a folder of cover letters just works. `% !TEX program = xelatex` is followed, and files that use `fontspec` switch to XeLaTeX automatically.
-- **Saves the PDF next to your .tex file** after each compile without errors (can be switched off beside Recompile).
-- **Spell checking uses the document's language** from babel or polyglossia, so English letters on a German Mac are no longer underlined everywhere.
-- **Faster builds with system fonts:** TeX no longer tries to generate fonts such as Calibri, which took many seconds and could leave junk folders behind.
+- **Your edits are safe.** Nothing you typed gets lost when you switch projects, close the window or quit.
+- **No surprise overwrites.** If another program changes a file you have open, Underleaf never overwrites it: you choose which version to keep.
+- **Old files stay as they are.** Older text encodings and Windows line endings are kept when you save.
+- **Discard uses the Trash,** so you can get a file back if you change your mind.
+- **Safer with downloaded projects.** Underleaf asks before running a project's own build scripts.
+- **A much better Visual Editor for CVs and letters.** They now look a lot closer to the finished page.
+
+Also new since 0.4.0:
+
+- **Save PDF button** puts the PDF next to your .tex file. This no longer happens after every compile; you can turn that back on under Settings → Advanced build options.
+- **Quick Open (⌘P)** jumps to any file or section.
+- **Find in the PDF (⌥⌘F)** and a dark reading mode for the PDF.
+- **Outline across all chapter files,** and a status bar with word count and spelling language.
+
+**Underleaf now needs macOS 13 (Ventura) or newer.**
 
 ## Install
 
-Works on macOS 11 or newer, on both Intel and Apple-chip Macs.
+Works on macOS 13 or newer, on both Intel and Apple-chip Macs.
 
 1. Install **MacTeX** (free, about 5 GB) from [tug.org/mactex](https://tug.org/mactex/) if you don't have it yet.
 2. Download **Underleaf-…dmg** below, open it and drag **Underleaf** into **Applications**.
