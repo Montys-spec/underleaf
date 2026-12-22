@@ -123,3 +123,19 @@ test('parseRecorder lists only the project files a build read', () => {
   const fls = 'PWD /p/thesis\nINPUT /usr/local/texlive/article.cls\nINPUT main.tex\nINPUT ./ch/one.tex\nINPUT ../shared/fig.pdf\nINPUT /p/.underleaf/build/x/main.aux\nINPUT main.tex\nOUTPUT main.log\n'
   assert.deepEqual(parseRecorder(fls, '/p'), ['thesis/main.tex', 'thesis/ch/one.tex', 'shared/fig.pdf'])
 })
+
+test('a project that cannot be written to says so instead of failing with a system error', async () => {
+  await withDocument(async (project, write, build) => {
+    await write(doc('Hi'))
+    await fs.rm(path.join(project.root, '.underleaf'), { recursive: true, force: true })
+    await fs.chmod(project.root, 0o555)
+    try {
+      const res = await build()
+      assert.equal(res.status, 'failure')
+      assert.match(res.entries[0].message, /cannot be made because nothing can be written/)
+      assert.doesNotMatch(res.entries[0].message, /EACCES/)
+    } finally {
+      await fs.chmod(project.root, 0o755)
+    }
+  })
+})

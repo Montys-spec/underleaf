@@ -189,6 +189,12 @@ test('missing packages and images are one entry each, with a line', () => {
   ])
 })
 
+test('a missing package is marked where it is loaded, not where TeX stopped', async () => {
+  const text = '% \\usepackage{nonexistentpkg}\n\\usepackage[a]{\n  graphicx,\n  nonexistentpkg\n}\n'
+  const [entry] = await locateLogEntries(fixture('missing-package'), { files: ['main.tex'], readFile: async () => text })
+  assert.deepEqual([entry.file, entry.line], ['main.tex', 4])
+})
+
 test('a missing font is named and its follow-up errors are left out', () => {
   const entries = fixture('missing-font')
   assert.equal(entries.length, 1)

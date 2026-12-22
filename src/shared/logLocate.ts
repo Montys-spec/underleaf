@@ -52,7 +52,9 @@ async function find(search: LogSearch, { files, md5 }: LogProject, read: (file: 
         ? findOpenEnvironment(text, search.name)
         : search.kind === 'character'
           ? firstIndex(text, search.characters)
-          : findBibliography(text, search.name)
+          : search.kind === 'package'
+            ? findLoading(text, search.name)
+            : findBibliography(text, search.name)
   // Files that LaTeX opened come first, so an old copy of a chapter is never blamed.
   const opened = 'files' in search ? search.files.filter((f) => SOURCE.test(f)) : []
   for (const file of new Set([...opened, ...sources])) {
@@ -146,11 +148,22 @@ function firstIndex(text: string, needles: string[]): number {
   return found.length ? Math.min(...found) : -1
 }
 
+function findLoading(text: string, name: string): number {
+  for (const m of text.matchAll(/\\(?:usepackage|RequirePackage|documentclass|LoadClass)\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}/g)) {
+    const names = m[1].split(',').map((n) => n.trim())
+    // With several names over several lines, point at the one that is missing.
+    if (names.includes(name) && !isCommented(text, m.index)) return m.index + m[0].lastIndexOf('{') + m[1].indexOf(name) + 1
+  }
+  return -1
+}
+
+const isCommented = (text: string, index: number): boolean => /(?:^|[^\\])%[^\n]*$/.test(text.slice(0, index))
+
 function findBibliography(text: string, name: string): number {
   const stem = name.replace(BIB, '')
   for (const m of text.matchAll(/\\(?:addbibresource|bibliography)\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}/g)) {
     const named = m[1].split(',').map((n) => (n.trim().split('/').pop() ?? '').replace(BIB, ''))
-    if (named.includes(stem) && !/(?:^|[^\\])%[^\n]*$/.test(text.slice(0, m.index))) return m.index
+    if (named.includes(stem) && !isCommented(text, m.index)) return m.index
   }
   return -1
 }

@@ -118,7 +118,7 @@ export const StatusBar = memo(function StatusBar({
           <button className="status-item status-btn" onClick={onOpenWordCount} title="Words in this file. Click to count the whole document (⇧⌘C)">
             {words.selection !== null
               ? `${words.selection.toLocaleString()} of ${words.file.toLocaleString()} words`
-              : `${words.file.toLocaleString()} words`}
+              : `${words.file.toLocaleString()} ${words.file === 1 ? 'word' : 'words'}`}
           </button>
         )}
       </div>

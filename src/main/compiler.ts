@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { promises as fs } from 'node:fs'
+import { constants, promises as fs } from 'node:fs'
 import path from 'node:path'
 import { locateLogEntries } from '../shared/logLocate.ts'
 import { latexmkEntries, parseLatexLog, type ParsedLogEntry } from '../shared/logParser.ts'
 import { compileHints, extractPreambleInfo } from '../shared/texScan.ts'
 import type { BuildScript, CompileResult, CompileStageEvent, FileNode, LogEntry, ProjectSettings, ResolvedCompiler } from '../shared/types.ts'
-import { atomicCopyFile, mapLimit, META_DIR, type Project } from './project.ts'
+import { atomicCopyFile, mapLimit, META_DIR, saveProblem, type Project } from './project.ts'
 import { readTextFile } from './textFile.ts'
 import { TOOL_ENV } from './tools.ts'
 import { projectBuildScript, withoutProjectScript } from './trust.ts'
@@ -164,7 +164,12 @@ export class CompileRunner {
       return failure(started, mainFile, compiler, `"${mainAbs}" cannot be compiled because the name contains one of the characters \` $ " \\. Rename the file or folder and try again.`)
     }
 
-    await fs.mkdir(outDir, { recursive: true })
+    try {
+      await fs.mkdir(outDir, { recursive: true })
+      await fs.access(outDir, constants.W_OK)
+    } catch (err) {
+      return failure(started, mainFile, compiler, `The PDF cannot be made because nothing can be written to the project folder: ${saveProblem(err)}`)
+    }
     // \include{dir/file} writes dir/file.aux into the output directory, which must already exist.
     await mirrorDirectories(project, path.dirname(mainAbs), outDir)
 

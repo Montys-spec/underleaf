@@ -9,6 +9,8 @@ export type LogSearch =
   | { kind: 'character'; characters: string[]; files: string[] }
   /** The command that names a bibliography file which does not exist. */
   | { kind: 'bibliography'; name: string }
+  /** The command that loads a package or class which is not installed. TeX stops a line or more later. */
+  | { kind: 'package'; name: string; files: string[] }
   /** A line of some .bib file; Biber only reports the name of its own temporary copy. */
   | { kind: 'bib-line'; line: number; token?: string; hash?: string }
 
@@ -171,6 +173,10 @@ export function parseLatexLog(log: string, opts: ParseOptions): ParsedLogEntry[]
     const shown = list.slice(0, 12).join(' ') + (list.length > 12 ? ' …' : '')
     entry.message = `Missing character: There is no ${shown} in font ${fontName(font)}.`
     entry.search = { kind: 'character', characters: list, files: [...opened] }
+  }
+  for (const e of entries) {
+    const name = /^LaTeX Error: File `([^']+)\.(?:sty|cls)' not found/.exec(e.message)?.[1]
+    if (name && e.file) e.search = { kind: 'package', name, files: [e.file] }
   }
   return withHints(dedupe(hideFollowUps(entries, opts)))
 }

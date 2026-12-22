@@ -106,7 +106,7 @@ export function buildNamespace(relPath: string): string {
 }
 
 /** Explains why a file could not be written, without system error codes. */
-function saveProblem(err: unknown): string {
+export function saveProblem(err: unknown): string {
   const { code, message } = err as NodeJS.ErrnoException
   if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') return 'you do not have permission to change files in this folder.'
   if (code === 'ENOSPC') return 'the disk is full.'
