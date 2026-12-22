@@ -19,7 +19,7 @@ const api: UnderleafApi = {
 
   readFile: (p) => ipcRenderer.invoke('fs:read', p),
   readBinary: (p) => ipcRenderer.invoke('fs:readBinary', p),
-  writeFile: (root, p, content) => ipcRenderer.invoke('fs:write', root, p, content),
+  writeFile: (root, p, content, base) => ipcRenderer.invoke('fs:write', root, p, content, base),
   createFile: (p) => ipcRenderer.invoke('fs:createFile', p),
   createFolder: (p) => ipcRenderer.invoke('fs:createFolder', p),
   renamePath: (from, to) => ipcRenderer.invoke('fs:rename', from, to),

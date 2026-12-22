@@ -58,8 +58,22 @@ export async function readTextFile(file: string): Promise<string> {
   return decodeText(await fs.readFile(file)).text
 }
 
-/** The bytes to save for `text`, in the format the file on disk already has. */
-export async function encodeLike(file: string, text: string): Promise<Uint8Array> {
+export function normalizeEol(text: string): string {
+  return text.replace(/\r\n?/g, '\n')
+}
+
+/**
+ * The bytes to save for `text`, in the format the file on disk already has.
+ * With `base` (the text this edit started from), returns null when the file has been
+ * changed by someone else since, so that change is not overwritten.
+ */
+export async function encodeLike(file: string, text: string, base?: string): Promise<Uint8Array | null> {
   const existing = await fs.readFile(file).catch(() => null)
-  return encodeText(text, existing ? decodeText(existing).format : DEFAULT_FORMAT)
+  if (!existing) return encodeText(text, DEFAULT_FORMAT)
+  const disk = decodeText(existing)
+  if (base !== undefined) {
+    const current = normalizeEol(disk.text)
+    if (current !== normalizeEol(base) && current !== normalizeEol(text)) return null
+  }
+  return encodeText(text, disk.format)
 }

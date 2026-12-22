@@ -89,6 +89,11 @@ export default function App() {
       <>
         <Workspace key={`${opened.current}:${project.root}`} initial={project} onLeave={leave} />
         {templateDialog}
+        {error && (
+          <div className="toast" role="alert" onClick={() => setError(null)}>
+            {error}
+          </div>
+        )}
       </>
     )
   if (!ready) return <div className="welcome" />

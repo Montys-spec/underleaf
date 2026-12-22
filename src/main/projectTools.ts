@@ -11,7 +11,7 @@ import type {
   WordCount
 } from '../shared/types.ts'
 import { mapLimit, type Project } from './project.ts'
-import { readTextFile } from './textFile.ts'
+import { normalizeEol, readTextFile } from './textFile.ts'
 import { runTool } from './tools.ts'
 
 const TEXT_EXT = /\.(tex|bib|sty|cls|txt|md|bst|bbx|cbx|ltx|dtx|ins|cfg|def|tikz)$/i
@@ -94,6 +94,25 @@ export function buildMatcher(opts: SearchOptions): RegExp {
   return new RegExp(source, `gu${opts.caseSensitive ? '' : 'i'}`)
 }
 
+/** Replaces matches line by line, exactly as the search results list them. */
+export function replaceInText(text: string, opts: SearchOptions, replacement: string): { text: string; count: number } {
+  const re = buildMatcher(opts)
+  let count = 0
+  const lines = normalizeEol(text)
+    .split('\n')
+    .map((line) =>
+      line.replace(re, (match: string, ...args: unknown[]) => {
+        if (!match) return match
+        count++
+        if (!opts.regex) return replacement
+        // Capture groups come before the numeric match offset.
+        const groups = args.slice(0, args.findIndex((a) => typeof a === 'number')) as (string | undefined)[]
+        return expandReplacement(replacement, match, groups)
+      })
+    )
+  return { text: lines.join('\n'), count }
+}
+
 export async function searchProject(
   project: Project,
   opts: SearchOptions,
@@ -115,7 +134,7 @@ export async function searchProject(
   for (const { file, text } of contents) {
     if (text === null) continue
     const matches: SearchFileResult['matches'] = []
-    const lines = text.split('\n')
+    const lines = normalizeEol(text).split('\n')
     for (let i = 0; i < lines.length && total < MAX_SEARCH_RESULTS; i++) {
       const lineText = lines[i]
       re.lastIndex = 0
@@ -147,23 +166,19 @@ export async function replaceInProject(
   opts: SearchOptions,
   replacement: string
 ): Promise<{ files: string[]; replacements: number }> {
-  const re = buildMatcher(opts)
   const textFiles = allFiles(await project.readTree()).filter((f) => TEXT_EXT.test(f))
   const changed: string[] = []
   let replacements = 0
 
+  // A file reachable through a link as well must only be changed once.
+  const seen = new Set<string>()
   await mapLimit(textFiles, 12, async (file) => {
+    const real = await fs.realpath(project.resolve(file)).catch(() => null)
+    if (!real || seen.has(real)) return
+    seen.add(real)
     const text = await readTextFile(project.resolve(file)).catch(() => null)
     if (text === null) return
-    let count = 0
-    const fileRe = new RegExp(re.source, re.flags)
-    const next = text.replace(fileRe, (...args) => {
-      count++
-      if (!opts.regex) return replacement
-      const fullMatch = args[0] as string
-      const groups = args.slice(1, -2) as (string | undefined)[]
-      return expandReplacement(replacement, fullMatch, groups)
-    })
+    const { text: next, count } = replaceInText(text, opts, replacement)
     if (count > 0) {
       await project.writeFileAtomic(file, next)
       changed.push(file)

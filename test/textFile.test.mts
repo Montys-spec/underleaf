@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { gitStatus, parseStatus } from '../src/main/git.ts'
+import { gitCommit, gitDiscard, gitStage, gitStatus, gitUnstage, parseStatus } from '../src/main/git.ts'
 import { Project } from '../src/main/project.ts'
-import { replaceInProject } from '../src/main/projectTools.ts'
+import { replaceInProject, replaceInText } from '../src/main/projectTools.ts'
 import { decodeText, encodeText, readTextFile } from '../src/main/textFile.ts'
 import { runTool } from '../src/main/tools.ts'
 
@@ -73,7 +73,7 @@ test('git status reads names with spaces, umlauts, arrows and renames', async ()
   assert.deepEqual(parseStatus('## main...origin/main [ahead 1]\0R  neu b.tex\0alt a.tex\0?? x -> y.tex\0'), {
     head: 'main...origin/main [ahead 1]',
     entries: [
-      { status: 'R ', path: 'neu b.tex' },
+      { status: 'R ', path: 'neu b.tex', from: 'alt a.tex' },
       { status: '??', path: 'x -> y.tex' }
     ]
   })
@@ -83,5 +83,105 @@ test('git status reads names with spaces, umlauts, arrows and renames', async ()
     await fs.writeFile(path.join(root, 'mein Projekt', 'Übung "eins".tex'), 'x')
     const st = await gitStatus(path.join(root, 'mein Projekt'))
     assert.deepEqual(st.changes, [{ status: '??', path: 'Übung "eins".tex' }])
+  })
+})
+
+test('a file changed by someone else is never overwritten by a save', async () => {
+  await withProject(async (p, root) => {
+    const file = path.join(root, 'main.tex')
+    await fs.writeFile(file, 'one\r\ntwo\r\n')
+    assert.equal(await p.writeFileAtomic('main.tex', 'one\ntwo!\n', 'one\ntwo\n'), 'saved')
+    await fs.writeFile(file, 'from a co-author')
+    assert.equal(await p.writeFileAtomic('main.tex', 'one\ntwo!!\n', 'one\ntwo!\n'), 'conflict')
+    assert.equal(await fs.readFile(file, 'utf8'), 'from a co-author')
+    assert.equal(await p.writeFileAtomic('main.tex', 'mine'), 'saved')
+    await assert.rejects(fs.chmod(file, 0o444).then(() => p.writeFileAtomic('main.tex', 'x')), /permission/)
+  })
+})
+
+test('the watcher reports an outside change made right after the app saved, but not the save itself', async () => {
+  await withProject(async (p, root) => {
+    await fs.writeFile(path.join(root, 'main.tex'), 'a')
+    await new Promise((r) => setTimeout(r, 300))
+    let events: string[] = []
+    p.watch((e) => events.push(e.kind === 'file' ? e.path : 'tree'))
+    try {
+      await new Promise((r) => setTimeout(r, 200))
+      events = []
+      await p.writeFileAtomic('main.tex', 'b')
+      await new Promise((r) => setTimeout(r, 500))
+      assert.equal(events.join(), '')
+      await fs.writeFile(path.join(root, 'main.tex'), 'outside')
+      await new Promise((r) => setTimeout(r, 600))
+      assert.ok(events.includes('main.tex'))
+    } finally {
+      p.close()
+    }
+  })
+})
+
+test('regex replace changes exactly what the line-by-line search shows', () => {
+  const re = (query: string) => ({ query, regex: true, caseSensitive: true, wholeWord: false })
+  assert.deepEqual(replaceInText('\\emph{one\ntwo} {x}', re('\\{[^}]*'), '{Z'), { text: '\\emph{Z\ntwo} {Z}', count: 2 })
+  assert.equal(replaceInText('a  b\n\nc', re('\\s+'), ' ').text, 'a b\n\nc')
+  assert.equal(replaceInText('%a\n%b', re('^%'), '').text, 'a\nb')
+  assert.equal(replaceInText('a1b', re('\\d*'), 'N').text, 'aNb')
+  assert.equal(replaceInText('ab', re('(?<x>a)(b)'), '$2$1$3').text, 'ba$3')
+})
+
+async function withRepo(fn: (root: string, git: (...args: string[]) => Promise<string>, trashed: string[]) => Promise<void>): Promise<void> {
+  await withProject(async (_p, root) => {
+    const git = async (...args: string[]) => (await runTool('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: root })).stdout
+    await git('init', '-q')
+    await git('config', 'user.name', 't')
+    await git('config', 'user.email', 't@example.com')
+    await fn(root, git, [])
+  })
+}
+
+test('discard trashes files that were never committed and restores committed ones', async () => {
+  await withRepo(async (root, git, trashed) => {
+    const write = (f: string, t: string) => fs.writeFile(path.join(root, f), t)
+    const read = (f: string) => fs.readFile(path.join(root, f), 'utf8')
+    const trash = async (abs: string) => {
+      trashed.push(path.basename(abs))
+      await fs.rm(abs)
+    }
+    // Staged, then edited, in a repository without commits: must end up in the Trash, not vanish.
+    await write('thesis.tex', 'v1')
+    await gitStage(root, 'thesis.tex')
+    await write('thesis.tex', 'v2')
+    await gitDiscard(root, 'thesis.tex', trash)
+    assert.deepEqual(trashed, ['thesis.tex'])
+
+    for (const f of ['ch1.tex', 'ch[1].tex', 'old.tex']) await write(f, `${f} long enough to be recognised as a rename`)
+    await gitCommit(root, 'first')
+    await write('ch1.tex', 'my edits')
+    await write('ch[1].tex', 'other edits')
+    await gitDiscard(root, 'ch[1].tex', trash)
+    assert.equal(await read('ch1.tex'), 'my edits')
+    assert.match(await read('ch[1].tex'), /^ch\[1\]/)
+
+    await git('mv', 'old.tex', 'new name.tex')
+    assert.equal((await gitStatus(root)).changes.find((c) => c.from)?.from, 'old.tex')
+    await gitUnstage(root, 'new name.tex')
+    assert.equal(await git('diff', '--cached', '--name-only'), '')
+    await git('add', '-A')
+    await gitDiscard(root, 'new name.tex', trash)
+    assert.match(await read('old.tex'), /^old/)
+    assert.deepEqual(trashed, ['thesis.tex', 'new name.tex'])
+  })
+})
+
+test('commit refuses to include staged files from outside the project folder', async () => {
+  await withRepo(async (root, git) => {
+    await fs.mkdir(path.join(root, 'thesis'))
+    await fs.writeFile(path.join(root, 'other.txt'), 'x')
+    await fs.writeFile(path.join(root, 'thesis', 'a.tex'), 'x')
+    await git('add', 'other.txt')
+    await assert.rejects(gitCommit(path.join(root, 'thesis'), 'chapter'), /outside the project \(other\.txt\)/)
+    await git('rm', '--cached', '-q', 'other.txt')
+    await gitCommit(path.join(root, 'thesis'), 'chapter')
+    assert.equal((await git('show', '--name-only', '--format=')).trim(), 'thesis/a.tex')
   })
 })

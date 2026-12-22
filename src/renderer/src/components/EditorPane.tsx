@@ -15,7 +15,7 @@ interface Props {
   onSelect: (path: string) => void
   onClose: (path: string) => void
   onTabContextMenu: (path: string, x: number, y: number) => void
-  onResolveConflict: (path: string, action: 'keep' | 'reload' | 'dismiss') => void
+  onResolveConflict: (path: string, action: 'keep' | 'reload') => void
   onReveal: (path: string) => void
   /** Formatting toolbar, shown above LaTeX files. */
   toolbar?: ReactNode
@@ -92,9 +92,6 @@ export const EditorPane = memo(function EditorPane({
             </button>
             <button className="btn btn-small" onClick={() => onResolveConflict(active, 'reload')}>
               Reload from Disk
-            </button>
-            <button className="btn btn-small btn-ghost" onClick={() => onResolveConflict(active, 'dismiss')}>
-              Dismiss
             </button>
           </div>
         </div>

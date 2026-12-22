@@ -43,6 +43,7 @@ export class SpellService {
     }
     child.on('exit', () => failAll(new Error('spell helper exited')))
     child.on('error', (err) => failAll(err))
+    child.stdin!.on('error', (err) => failAll(err))
     this.child = child
     return child
   }

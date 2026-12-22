@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import path from 'node:path'
-import type { LspOptions, LspStatus } from '@shared/types'
+import { SERVER_EXIT, type LspOptions, type LspStatus } from '../shared/types.ts'
 import { META_DIR } from './project'
 import { findExecutable, runTool, TOOL_ENV } from './tools'
 
@@ -37,11 +37,16 @@ export class TexlabBridge {
     child.stderr.on('data', () => {
       // texlab logs to stderr; nothing actionable for the user.
     })
-    child.on('exit', () => {
-      if (this.child === child) this.child = undefined
-    })
-    child.on('error', () => {
-      if (this.child === child) this.child = undefined
+    // stop() clears `child` first, so reaching this with the same child means it crashed.
+    const gone = () => {
+      if (this.child !== child) return
+      this.child = undefined
+      this.toRenderer(JSON.stringify({ jsonrpc: '2.0', method: SERVER_EXIT }))
+    }
+    child.on('exit', gone)
+    child.on('error', gone)
+    child.stdin.on('error', () => {
+      // Writing to a server that just died; the exit handler deals with it.
     })
     return { available: true, version }
   }

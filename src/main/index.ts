@@ -77,13 +77,15 @@ async function addRecent(p: Project): Promise<void> {
 }
 
 async function openProject(root: string): Promise<ProjectInfo> {
-  project?.close()
+  // Load first: if the folder cannot be opened, the current project keeps working.
+  const p = new Project(root)
+  if (!existsSync(p.root)) throw new Error(`The folder "${p.root}" no longer exists.`)
+  await p.load()
   await runner.stopAndWait()
+  project?.close()
   builtFile = undefined
   pdfVersion++
   texlab.stop()
-  const p = new Project(root)
-  await p.load()
   project = p
   p.watch((e) => win?.webContents.send('fs:change', e))
   await addRecent(p)
@@ -287,10 +289,10 @@ function registerIpc(): void {
   ipcMain.handle('fs:readBinary', async (_e, rel: string) => new Uint8Array(await fs.readFile(requireProject().resolve(rel))))
   // `root` names the project the text was edited in, so a late save can never land in a
   // same-named file of a project that was opened in the meantime.
-  ipcMain.handle('fs:write', async (_e, root: string, rel: string, content: string) => {
+  ipcMain.handle('fs:write', async (_e, root: string, rel: string, content: string, base?: string) => {
     const p = requireProject()
     if (p.root !== root) throw new Error(`"${rel}" was not saved because its project is no longer open.`)
-    await p.writeFileAtomic(rel, content)
+    return p.writeFileAtomic(rel, content, base)
   })
   ipcMain.handle('fs:createFile', async (_e, rel: string) => {
     const p = requireProject()
@@ -307,7 +309,9 @@ function registerIpc(): void {
   ipcMain.handle('fs:rename', async (_e, from: string, to: string) => {
     const p = requireProject()
     const dest = p.resolve(to)
-    if (existsSync(dest)) throw new Error(`"${to}" already exists.`)
+    // Changing only upper/lower case finds the file itself on a normal Mac disk.
+    const sameFile = existsSync(dest) && statSync(dest).ino === statSync(p.resolve(from)).ino
+    if (existsSync(dest) && !(sameFile && from.toLowerCase() === to.toLowerCase())) throw new Error(`"${to}" already exists.`)
     await fs.mkdir(path.dirname(dest), { recursive: true })
     await fs.rename(p.resolve(from), dest)
   })

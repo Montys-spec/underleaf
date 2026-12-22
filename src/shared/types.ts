@@ -138,6 +138,8 @@ export interface SearchFileResult {
 
 export interface GitChange {
   path: string
+  /** The previous name, for a staged rename. */
+  from?: string
   /** Two-letter porcelain status, e.g. ' M', '??', 'A '. */
   status: string
 }
@@ -192,6 +194,9 @@ export interface LspStatus {
   error?: string
 }
 
+/** Notification sent to the page when texlab stops unexpectedly. */
+export const SERVER_EXIT = 'underleaf/serverExit'
+
 export interface LspOptions {
   /** Run chktex style checks when files are opened and saved. */
   chktex: boolean
@@ -213,8 +218,11 @@ export interface UnderleafApi {
 
   readFile(path: string): Promise<string>
   readBinary(path: string): Promise<Uint8Array>
-  /** Saves a file of the project at `root`; refused when another project is open by now. */
-  writeFile(root: string, path: string, content: string): Promise<void>
+  /**
+   * Saves a file of the project at `root`; refused when another project is open by now.
+   * `base` is the text the edits started from: if the file on disk differs, nothing is written.
+   */
+  writeFile(root: string, path: string, content: string, base?: string): Promise<'saved' | 'conflict'>
   createFile(path: string): Promise<void>
   createFolder(path: string): Promise<void>
   renamePath(from: string, to: string): Promise<void>

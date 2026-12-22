@@ -224,6 +224,11 @@ export class EditorManager {
     return this.docOf(path)?.toString()
   }
 
+  /** The text of a file as last loaded or saved. */
+  savedContent(path: string): string | undefined {
+    return this.docs.get(path)?.savedDoc.toString()
+  }
+
   isDirty(path: string): boolean {
     const doc = this.docs.get(path)
     if (!doc) return false
@@ -266,6 +271,8 @@ export class EditorManager {
       doc.savedDoc = currentDoc
       return 'unchanged'
     }
+    // The disk still holds what was last saved, so only the buffer is ahead.
+    if (nextDoc.eq(doc.savedDoc)) return 'unchanged'
     if (this.isDirty(path)) return 'conflict'
     this.forceReloadFromDisk(path, content)
     return 'reloaded'

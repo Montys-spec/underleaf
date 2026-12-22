@@ -325,6 +325,12 @@ export function Workspace({ initial, onLeave }: Props) {
     }
   }, [manager])
 
+  /** Pauses autosave for a file that changed on disk while it has unsaved edits, and shows the banner. */
+  const markConflict = useCallback((path: string) => {
+    conflictedRef.current = new Set(conflictedRef.current).add(path)
+    setConflicted((prev) => (prev.has(path) ? prev : new Set(prev).add(path)))
+  }, [])
+
   /** Serialized, coalescing save queue so concurrent saves never overlap or corrupt saved state. */
   const saveAll = useCallback(async () => {
     window.clearTimeout(autosaveTimer.current)
@@ -344,7 +350,10 @@ export function Workspace({ initial, onLeave }: Props) {
           if (!docSnapshot) continue
           const content = docSnapshot.toString()
           try {
-            await api.writeFile(initial.root, path, content)
+            if ((await api.writeFile(initial.root, path, content, manager.savedContent(path))) === 'conflict') {
+              markConflict(path)
+              continue
+            }
             manager.markSaved(path, docSnapshot)
             texlabRef.current?.didSave(`${initial.root}/${path}`)
             wroteAny = true
@@ -368,7 +377,7 @@ export function Workspace({ initial, onLeave }: Props) {
     })
     saveChainRef.current = p
     await p
-  }, [initial.root, manager, refreshPreamble, refreshProjectOutline, refreshSymbols, showError])
+  }, [initial.root, manager, markConflict, refreshPreamble, refreshProjectOutline, refreshSymbols, showError])
 
   /** Saves open files. If some could not be saved, asks before their edits would be lost. */
   const saveOrAsk = useCallback(
@@ -507,7 +516,7 @@ export function Workspace({ initial, onLeave }: Props) {
   )
 
   const resolveConflict = useCallback(
-    async (path: string, action: 'keep' | 'reload' | 'dismiss') => {
+    async (path: string, action: 'keep' | 'reload') => {
       setConflicted((prev) => {
         const next = new Set(prev)
         next.delete(path)
@@ -926,14 +935,27 @@ export function Workspace({ initial, onLeave }: Props) {
         if (!rel) return null
         await openFile(rel)
         return manager.view
+      },
+      () => {
+        // Restart after a crash, but fall back to the built-in completion if it keeps happening.
+        manager.setLanguageServer(null)
+        if (restarts++ < 2) startTexlab()
+        else {
+          setLspStatus({ available: false, error: 'texlab stopped unexpectedly. Reopen the project to start it again.' })
+          void refreshSymbols()
+        }
       }
     )
     texlabRef.current = texlab
-    texlab.start({ chktex: getPrefs().styleHints }).then((status) => {
-      setLspStatus(status)
-      if (status.available) manager.setLanguageServer((path) => texlab.extensionFor(`${initial.root}/${path}`))
-      else void refreshSymbols()
-    })
+    let restarts = 0
+    const startTexlab = () =>
+      void texlab.start({ chktex: getPrefs().styleHints }).then((status) => {
+        if (texlabRef.current !== texlab) return
+        setLspStatus(status)
+        if (status.available) manager.setLanguageServer((path) => texlab.extensionFor(`${initial.root}/${path}`))
+        else void refreshSymbols()
+      })
+    startTexlab()
 
     return () => {
       unsubStage()
@@ -943,6 +965,7 @@ export function Workspace({ initial, onLeave }: Props) {
       window.clearTimeout(toastTimer.current)
       clearImageCache()
       texlab.stop()
+      texlabRef.current = null
       manager.setLanguageServer(null)
       manager.destroy()
     }
@@ -1039,14 +1062,7 @@ export function Workspace({ initial, onLeave }: Props) {
           const content = await api.readFile(path).catch(() => null)
           if (content === null) return
           const status = manager.reloadFromDisk(path, content)
-          if (status === 'conflict') {
-            setConflicted((prev) => {
-              if (prev.has(path)) return prev
-              const next = new Set(prev)
-              next.add(path)
-              return next
-            })
-          }
+          if (status === 'conflict') markConflict(path)
         }
 
         if (e.kind === 'file') {
@@ -1072,7 +1088,7 @@ export function Workspace({ initial, onLeave }: Props) {
         }
         if (gone.length) await closeTabs(gone, { save: false })
       }),
-    [clearImageCache, closeTabs, manager, refresh, refreshPreamble, refreshProjectOutline, refreshSymbols]
+    [clearImageCache, closeTabs, manager, markConflict, refresh, refreshPreamble, refreshProjectOutline, refreshSymbols]
   )
 
   const exportPdf = useCallback(async () => {
@@ -1358,7 +1374,11 @@ export function Workspace({ initial, onLeave }: Props) {
                   <SearchPanel
                     focusSeq={searchFocus}
                     getDirtyOverrides={() => manager.dirtyContents()}
-                    beforeReplace={saveAll}
+                    beforeReplace={async () => {
+                      await saveAll()
+                      const unsaved = manager.dirtyPaths()
+                      if (unsaved.length) throw new Error(`Save or resolve ${unsaved.join(', ')} first.`)
+                    }}
                     onOpenMatch={(file, line, column, length) => void openAt(file, line, column, length)}
                     onReplaced={async (files) => {
                       for (const f of files) {
