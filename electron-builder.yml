@@ -23,7 +23,8 @@ mac:
   target:
     - target: dmg
       arch: universal
-  minimumSystemVersion: '11.0'
+  # Must match what the bundled Electron needs; the Release workflow checks it.
+  minimumSystemVersion: '13.0'
   # Ad-hoc signature: required to run on Apple Silicon, free, but not trusted by Gatekeeper
   # (users approve the app once). Replace with a Developer ID to sign and notarize properly.
   identity: '-'
