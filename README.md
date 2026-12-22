@@ -13,17 +13,26 @@ with your own TeX installation. No account, no subscription, your files stay whe
   Click anything to edit its source. A formatting toolbar inserts headings, lists, math, links, references, figures and tables.
 - **Projects are folders.** Open any folder, or start from a template: article, paper with
   bibliography, thesis with chapters, Beamer slides, problem set, letter.
-- **Compile like Overleaf.** `latexmk` with pdfLaTeX, XeLaTeX or LuaLaTeX; BibTeX/Biber run
-  automatically. Auto-compile after you stop typing, or press ⌘S / ⌘↵. "Recompile from scratch"
-  clears the cache.
+- **Compile like Overleaf.** `latexmk` with pdfLaTeX, XeLaTeX or LuaLaTeX; Underleaf picks the
+  right one unless you choose it yourself, and BibTeX/Biber run automatically. Auto-compile after
+  you stop typing, or press ⌘S / ⌘↵. "Recompile from scratch" clears the cache. For long documents,
+  *Draft mode* (Settings → Advanced build options) gives a quick preview without the bibliography.
 - **A folder of documents works.** If the open file is a complete document (a CV, a cover letter),
   Recompile builds that file; otherwise it builds the project's main file. `% !TEX program` and
   `% !TEX root` are followed, and files that load `fontspec` switch to XeLaTeX on their own.
-- **The PDF lands next to your .tex file** after every compile without errors, ready to send.
-  Switch this off in the menu beside Recompile.
+- **Save PDF.** One click puts the finished PDF next to your .tex file, ready to send. To have that
+  happen after every compile without errors, turn on *Auto-save PDF* under Settings → Advanced build
+  options.
+- **Your work is safe.** Edits save themselves, also when you switch projects, close the window or
+  quit. If another program changed a file you are editing, Underleaf asks which version to keep
+  instead of overwriting either one. Older text encodings and Windows line endings stay as they are.
+- **Careful with downloaded projects.** A LaTeX project can contain scripts that run programs on
+  your Mac. Underleaf asks before it runs a project's own build scripts; only say yes if you trust
+  where the project came from.
 - **Readable errors.** The TeX log becomes clickable cards (errors, warnings, bad boxes), and the
-  lines are underlined in the editor.
-- **PDF viewer.** Zoom, selectable text, clickable links and cross-references, export, open in Preview.
+  lines are underlined in the editor. F8 jumps to the next one.
+- **PDF viewer.** Search in the PDF (⌥⌘F), zoom, fit to width or whole page, jump to a page, a dark
+  reading mode, selectable text, clickable links and cross-references, export, open in Preview.
 - **SyncTeX.** Double-click the PDF to jump to the source; ⌘J shows the cursor's spot in the PDF.
 - **Smart editing with [texlab](https://github.com/latex-lsp/texlab)** (included in the app). Completion of commands,
   environments, `\ref` labels (with their numbers), `\cite` keys and file names; hover previews of
@@ -32,13 +41,18 @@ with your own TeX installation. No account, no subscription, your files stay whe
 - **Spell checking** with macOS dictionaries, LaTeX-aware (skips commands, math, labels), in each
   document's language: the one it declares with babel or polyglossia, otherwise detected from its
   text. Right-click for suggestions.
-- **File outline, project-wide search and replace, word count** (texcount).
-- **Source control.** Initialise a git repository, see changes and diffs, commit, push and pull.
+- **Find your way around.** ⌘P opens any file or section by typing part of its name (start with `@`
+  to see sections only). The outline can follow a thesis through all its chapter files, and search
+  and replace works across the whole project.
+- **Status bar.** Shows the word count of the file or your selection, the spelling language (click
+  to change it) and what the compiler is doing. Click the word count for the whole project (texcount).
+- **Source control.** Create a git repository, see what changed, stage or discard single files,
+  commit, push and pull.
 - **Light and dark themes**, following macOS by default.
 
 ## Install (for friends)
 
-Underleaf runs on any Mac with macOS 11 or newer, Intel or Apple chip.
+Underleaf runs on any Mac with macOS 13 (Ventura) or newer, Intel or Apple chip.
 
 1. **Install MacTeX**, the LaTeX system Underleaf uses to build PDFs. It's free and about 5 GB:
    download `MacTeX.pkg` from [tug.org/mactex](https://tug.org/mactex/) and install it.
@@ -59,7 +73,7 @@ That's it: click **New project** or open any folder with `.tex` files. Everythin
 
 ## Build from source
 
-Requirements: macOS 11+, [MacTeX](https://tug.org/mactex/), Node.js 20+ and Xcode Command Line
+Requirements: macOS 13+, [MacTeX](https://tug.org/mactex/), Node.js 22.18+ and Xcode Command Line
 Tools (`xcode-select --install`, for `swiftc`).
 
 ```bash
@@ -76,11 +90,15 @@ For development with hot reload: `npm run dev`. To open a folder directly on lau
 
 ## Making a release
 
-1. Bump `version` in `package.json` and commit.
-2. Tag and push: `git tag v0.2.0 && git push origin main v0.2.0`.
+1. Set the new version with `npm version --no-git-tag-version <version>`, rewrite
+   `.github/release-notes.md` and commit.
+2. Tag and push, for example: `git tag v0.6.0 && git push origin main v0.6.0`.
 3. The **Release** workflow builds the universal DMG on GitHub's Macs and publishes it as a
-   GitHub Release with install instructions. You can also run it by hand from the Actions tab to
-   get the DMG as a download without publishing.
+   GitHub Release with those notes.
+
+You can also run the workflow by hand from the Actions tab. On a branch it only builds the DMG as a
+download. On a version tag it publishes, and updates the release if it already exists. If a run
+fails because GitHub has no free Mac, run it by hand on the tag and choose another runner.
 
 The app is ad-hoc signed, which is free and lets it run on Apple chips, but macOS asks users to
 approve it once (step 4 above). To remove that step, join the Apple Developer Program, sign with
@@ -90,11 +108,11 @@ certificate to the workflow.
 ## How it works
 
 - Underleaf adds a hidden `.underleaf/` folder to each project holding `settings.json` (main
-  document, compiler) and the build output, and git-ignores it automatically.
+  document, compiler, build options) and the build output, and git-ignores it automatically.
 - Compiling runs `latexmk -f -interaction=nonstopmode -file-line-error -synctex=1` with the output
   in `.underleaf/build`, so your project folder stays clean.
 - Edits autosave after a second of inactivity. Files changed by other programs reload automatically
-  (unless you have unsaved edits in that file).
+  (if you have unsaved edits in that file, Underleaf asks which version to keep).
 - Spell checking runs through `underleaf-spell`, a small Swift helper (`native/spell.swift`) built
   as a universal binary by `npm run native` and shipped inside the app, as is texlab. A texlab
   installed with Homebrew is used only when the bundled one is missing.
@@ -104,7 +122,12 @@ certificate to the workflow.
 | ⌘S / ⌘↵ | Save and recompile |
 | ⌘J | Show cursor position in the PDF |
 | Double-click PDF | Jump to the source line |
+| ⌘P | Quick Open: go to a file or section |
+| ⇧⌘V | Switch between Code and Visual Editor |
+| F8 / ⇧F8 | Next / previous error |
+| ⌥⌘F | Find in the PDF |
 | ⌘L | Toggle logs |
+| ⌘\ | Toggle sidebar |
 | ⇧⌘F | Search the project |
 | ⇧⌘G | Source control |
 | ⇧⌘O | Toggle file outline |
@@ -133,4 +156,4 @@ test/           node --test suites (npm test)
 ## License
 
 Underleaf is MIT licensed (see [LICENSE](LICENSE)). It bundles texlab, which is GPL-3.0 licensed;
-see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for it and the other libraries.
