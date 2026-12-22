@@ -157,7 +157,11 @@ test('deleting a selection keeps markup balanced', () => {
     ['a ¦b \\textbf{c} d¦ e', 'a ¦ e'],
     ['a \\textbf{¦bold¦} b', 'a \\textbf{¦} b'],
     ['a \\textbf{bold¦}¦ b', 'a \\textbf{bold¦ b'],
-    ['\\begin{itemize}\n\\item One ¦two\n\\end{itemize}\nafter¦ more', '\\begin{itemize}\n\\item One ¦\\end{itemize} more']
+    ['\\begin{itemize}\n\\item One ¦two\n\\end{itemize}\nafter¦ more', '\\begin{itemize}\n\\item One ¦\\end{itemize} more'],
+    // A marker without its partner is source like any other.
+    ['One\n\\end{figure}¦\nTwo', 'One\n\\end{figure¦\nTwo'],
+    ['One¦\n\\end{figure}¦\nTwo', 'One¦\nTwo'],
+    ['One\n\\end{fig¦ure}\nT¦wo', 'One\n\\end{fig¦wo']
   ]
   for (const [before, after] of cases) assert.equal(press(before, 'Backspace'), after, before)
 })

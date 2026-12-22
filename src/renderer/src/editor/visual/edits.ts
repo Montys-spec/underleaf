@@ -157,6 +157,8 @@ export function cleanDeletion(state: EditorState, parse: VisualDoc, from: number
       if (!inside && from <= w.contentFrom && to >= w.contentTo) gone.push({ from: w.from, to: w.to })
       else spans = subtract(subtract(spans, open), close)
     } else if (node.kind === 'begin' || node.kind === 'end') {
+      // Without a partner it is plain source, and deleting it is the way to repair the document.
+      if (node.stray) continue
       if (from <= node.from && to >= node.to) {
         pairs ??= envPairs(parse.nodes)
         const other = pairs.get(node)
@@ -212,8 +214,8 @@ export function planDelete(state: EditorState, parse: VisualDoc, forward: boolea
 
   const c = sel.head
   const line = doc.lineAt(c)
-  // Nodes on this line, plus any that enclose it.
-  const near = parse.nodes.filter((n) => n.from <= line.to && n.to >= line.from)
+  // Nodes on this line, plus any that enclose it. Markers without a partner are plain text here.
+  const near = parse.nodes.filter((n) => n.from <= line.to && n.to >= line.from && !('stray' in n && n.stray))
   const wrappers = near.map((n) => ({ node: n, w: wrapperOf(n, slice) })).filter((x): x is { node: VNode; w: Wrapper } => x.w !== null)
 
   for (const { node, w } of wrappers) {
@@ -351,7 +353,7 @@ function markerLine(state: EditorState, parse: VisualDoc, lineNumber: number): E
   const line = state.doc.line(lineNumber)
   for (const n of parse.nodes) {
     if (n.from > line.to) break
-    if ((n.kind === 'begin' || n.kind === 'end') && n.from >= line.from && n.to <= line.to) {
+    if ((n.kind === 'begin' || n.kind === 'end') && !n.stray && n.from >= line.from && n.to <= line.to) {
       return state.sliceDoc(line.from, n.from).trim() === '' && state.sliceDoc(n.to, line.to).trim() === '' ? n : null
     }
   }

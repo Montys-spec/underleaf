@@ -170,3 +170,11 @@ test('indentation and setup code are not part of the page', () => {
   assert.match(seen('\\begin{verbatim}\n  a\n\\end{verbatim}'), /\n {2}a\n/)
   assert.equal(page(stateOf(' ¦ One\n  two', extensions)), '  One\ntwo')
 })
+
+test('an environment marker without its partner stays in view', () => {
+  assert.equal(seen('One\n\\end{figure}\nTwo'), 'One\n\\end{figure}\nTwo')
+  assert.equal(seen('\\begin{center}\nOne'), '\\begin{center}\nOne')
+  const [open, inner, close] = parseVisual('\\begin{center}\n\\begin{quote}\nOne\n\\end{center}').nodes
+  assert.deepEqual([open, inner, close].map((n) => (n.kind === 'begin' || n.kind === 'end') && !!n.stray), [false, true, false])
+  assert.equal(seen('\\documentclass{article}\n\\begin{document}\nOne\n\\end{document}').includes('\\end'), false)
+})

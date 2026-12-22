@@ -37,7 +37,8 @@ export type VNode =
    * marker is the bullet or number the list's options ask for: [label=(\alph*)].
    */
   | { kind: 'item'; from: number; to: number; list: ListKind; index: number; depth: number; level: number; label?: string; marker?: string }
-  | { kind: 'begin' | 'end'; name: string; from: number; to: number; title?: string; list?: boolean }
+  /** stray: it has no partner in this file, which LaTeX will complain about. */
+  | { kind: 'begin' | 'end'; name: string; from: number; to: number; title?: string; list?: boolean; stray?: boolean }
   | { kind: 'float'; name: string; from: number; to: number; bodyFrom: number; bodyTo: number }
   | { kind: 'table'; from: number; to: number; rows: TableRow[]; colAligns?: ('left' | 'center' | 'right')[]; hasRules?: boolean; width?: string }
   /** Without a width the rule fills the line. */
@@ -1382,5 +1383,15 @@ export function parseVisual(text: string): VisualDoc {
 
   // Floats are emitted when they close; keep the list in document order.
   nodes.sort((a, b) => a.from - b.from || b.to - a.to)
+  const open: Extract<VNode, { kind: 'begin' | 'end' }>[] = []
+  for (const node of nodes) {
+    if (node.kind === 'begin') open.push(node)
+    else if (node.kind === 'end' && node.name !== 'document') {
+      const at = open.findLastIndex((b) => b.name === node.name)
+      if (at === -1) node.stray = true
+      else for (const b of open.splice(at).slice(1)) b.stray = true
+    }
+  }
+  for (const b of open) b.stray = true
   return doc
 }

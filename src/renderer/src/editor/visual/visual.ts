@@ -499,7 +499,8 @@ function build(
             }
           }
         }
-        if (onLine) {
+        // A marker without its partner stays in view: it is what stops the document from compiling.
+        if (onLine || node.stray) {
           markup(node.from, node.to)
           break
         }
