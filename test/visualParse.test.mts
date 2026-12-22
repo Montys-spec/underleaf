@@ -63,9 +63,9 @@ test('letters: font groups, spacing commands and comments', () => {
   assert.equal((nodes[nodes.length - 1] as Extract<VNode, { kind: 'layout' }>).effect, 'pagebreak')
 })
 
-test('plain brace groups and escapes stay text', () => {
+test('plain brace groups are nodes without a style, escapes are symbols', () => {
   const doc = parseVisual('A {group} and 5\\,km \\textbar{} B')
-  assert.deepEqual(doc.nodes.map((n) => (n.kind === 'symbol' ? n.text : n.kind)), ['\u2009', '|'])
+  assert.deepEqual(doc.nodes.map((n) => (n.kind === 'symbol' ? n.text : n.kind)), ['styled', '\u2009', '|'])
 })
 
 test('lists number items per level', () => {

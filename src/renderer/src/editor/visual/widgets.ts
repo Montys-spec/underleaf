@@ -496,6 +496,83 @@ export class CommentWidget extends RevealWidget {
   }
 }
 
+/** A command of the document's own, drawn as what it prints. */
+export class MacroWidget extends RevealWidget {
+  constructor(
+    readonly html: string,
+    readonly wide: boolean,
+    revealAt: number
+  ) {
+    super(revealAt)
+  }
+
+  eq(other: MacroWidget): boolean {
+    return other.html === this.html && other.wide === this.wide
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const el = document.createElement('span')
+    el.className = `cm-v-macro${this.wide ? ' wide' : ''}`
+    el.innerHTML = this.html
+    return this.attach(el, view)
+  }
+}
+
+const CONTENTS_TITLES: Record<string, string> = {
+  tableofcontents: 'Table of contents',
+  listoffigures: 'List of figures',
+  listoftables: 'List of tables',
+  printbibliography: 'Bibliography',
+  bibliography: 'Bibliography',
+  printglossary: 'Glossary',
+  printglossaries: 'Glossaries',
+  printindex: 'Index'
+}
+
+/** Stands for a list LaTeX writes itself: \tableofcontents, \printbibliography. */
+export class ContentsWidget extends RevealWidget {
+  constructor(
+    readonly name: string,
+    readonly detail: string | undefined,
+    revealAt: number
+  ) {
+    super(revealAt)
+  }
+
+  eq(other: ContentsWidget): boolean {
+    return other.name === this.name && other.detail === this.detail
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const el = document.createElement('div')
+    el.className = 'cm-v-contents'
+    el.innerHTML = `<b>${CONTENTS_TITLES[this.name] ?? escapeHtml(this.name)}</b>${this.detail ? ` ${escapeHtml(this.detail)}` : ''}<span>made by LaTeX, shown in the PDF</span>`
+    return this.attach(el, view)
+  }
+}
+
+/** Text the letter class adds from the preamble: the sender's address and the signature. */
+export class LetterWidget extends WidgetType {
+  constructor(
+    readonly html: string,
+    readonly place: 'head' | 'signature'
+  ) {
+    super()
+  }
+
+  eq(other: LetterWidget): boolean {
+    return other.html === this.html && other.place === this.place
+  }
+
+  toDOM(): HTMLElement {
+    const el = document.createElement('div')
+    el.className = `cm-v-letter-${this.place}`
+    el.title = 'Set in the preamble'
+    el.innerHTML = this.html
+    return el
+  }
+}
+
 /** Crisp horizontal rule for `\rule[...]{w}{h}` and `\hrule`. */
 export class RuleWidget extends RevealWidget {
   constructor(

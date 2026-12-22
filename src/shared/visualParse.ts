@@ -7,14 +7,22 @@ import { matchBracedLatexAccent, matchLatexAccent, matchLatexSpecialLetter } fro
  * recognise is simply left as source.
  */
 
-export type FormatStyle = 'bold' | 'italic' | 'emph' | 'underline' | 'mono' | 'smallcaps' | 'sans' | 'strike'
+export type FormatStyle = 'bold' | 'italic' | 'emph' | 'underline' | 'mono' | 'smallcaps' | 'sans' | 'strike' | 'super' | 'sub' | 'upper' | 'plain'
 export type ListKind = 'itemize' | 'enumerate' | 'description'
 
 export type VNode =
-  | { kind: 'section'; level: number; from: number; to: number; contentFrom: number; contentTo: number }
+  /** `rule` is set for headings the document defines itself (\cvsection) with a line under the title. */
+  | { kind: 'section'; level: number; from: number; to: number; contentFrom: number; contentTo: number; rule?: boolean; color?: string }
   | { kind: 'format'; style: FormatStyle; from: number; to: number; contentFrom: number; contentTo: number }
   /** \verb|...| and \lstinline: the content is shown exactly as typed. */
   | { kind: 'verb'; from: number; to: number; contentFrom: number; contentTo: number }
+  | { kind: 'color'; from: number; to: number; contentFrom: number; contentTo: number; color: string }
+  /** Parts of a letter that print their argument: the recipient, \opening, \closing, \encl, \cc, \ps. */
+  | { kind: 'letter'; part: string; from: number; to: number; contentFrom: number; contentTo: number }
+  /** A command the document defines, with its arguments, and the bullet its \item would get here. */
+  | { kind: 'macro'; name: string; from: number; to: number; args: string[]; marker?: string }
+  /** Lists that LaTeX writes: \tableofcontents, \printbibliography... */
+  | { kind: 'contents'; name: string; detail?: string; from: number; to: number }
   | { kind: 'footnote'; from: number; to: number; contentFrom: number; contentTo: number }
   | { kind: 'caption'; from: number; to: number; contentFrom: number; contentTo: number }
   | { kind: 'link'; from: number; to: number; url: string; contentFrom: number; contentTo: number }
@@ -44,8 +52,14 @@ export type VNode =
    * 'break', 'space' and 'fill' only occur between two pieces of text on one source line.
    */
   | { kind: 'layout'; from: number; to: number; effect?: LayoutEffect; width?: string }
-  /** A brace group opened by declarations: {\bfseries\large Name}. */
-  | { kind: 'styled'; from: number; to: number; contentFrom: number; contentTo: number; styles: FormatStyle[]; size?: number; align?: Align }
+  /** A brace group, perhaps opened by declarations: {\bfseries\large Name}. LaTeX does not print the braces. */
+  | { kind: 'styled'; from: number; to: number; contentFrom: number; contentTo: number; styles: FormatStyle[]; size?: number; scale?: number; align?: Align; color?: string }
+  /**
+   * A declaration in running text (\bfseries, \small, \color{red}): it applies from its end to `scopeTo`,
+   * where its group or environment ends or another declaration replaces it.
+   * `scale` is relative to the text around it, `size` to the document's text.
+   */
+  | { kind: 'declare'; name: string; from: number; to: number; scopeTo: number; style?: FormatStyle; scale?: number; color?: string }
 
 export type Align = 'left' | 'center' | 'right'
 export type LayoutEffect = 'right' | 'pagebreak' | 'break' | 'space' | 'fill' | 'align-left' | 'align-center' | 'align-right'
@@ -63,6 +77,14 @@ export interface TableRow {
   ruleAbove: boolean
 }
 
+/** \newcommand{\name}[args][optional]{body} */
+export interface UserCommand {
+  args: number
+  /** Default of the first argument, when that one is optional. */
+  optional?: string
+  body: string
+}
+
 export interface VisualDoc {
   nodes: VNode[]
   /** Everything up to and including `\begin{document}`, when the file has a preamble. */
@@ -70,12 +92,26 @@ export interface VisualDoc {
   title?: string
   author?: string
   date?: string
+  /** Commands defined in this document, by name without the backslash. */
+  commands: Record<string, UserCommand>
+  /** \definecolor, as CSS colours. */
+  colors: Record<string, string>
+  /** What the letter class prints around a letter. */
+  letter?: { address?: string; signature?: string; name?: string }
+  /** Whether the document's own section style has a line under the title. */
+  sectionRule: boolean
+  /** For dates and the words LaTeX adds, e.g. 'de-DE'. */
+  locale: string
   /** Math macros from \newcommand and \DeclareMathOperator, for KaTeX. */
   macros: Record<string, string>
   /** \graphicspath entries, relative to the document. */
   graphicsPaths: string[]
   /** Environments whose content is shown exactly as typed. */
   verbatim: { from: number; to: number }[]
+  /** Commands that are not recognised, and so stay in view as source. */
+  unknown: { from: number; to: number }[]
+  /** White space at the start of body lines, which LaTeX ignores. */
+  indents: { from: number; to: number }[]
 }
 
 const SECTION_LEVEL: Record<string, number> = {
@@ -98,7 +134,15 @@ const FORMAT: Record<string, FormatStyle> = {
   texttt: 'mono',
   textsc: 'smallcaps',
   textsf: 'sans',
-  sout: 'strike'
+  sout: 'strike',
+  textsuperscript: 'super',
+  textsubscript: 'sub',
+  MakeUppercase: 'upper',
+  textrm: 'plain',
+  textnormal: 'plain',
+  textup: 'plain',
+  textmd: 'plain',
+  mbox: 'plain'
 }
 
 const REF = new Set(['ref', 'eqref', 'pageref', 'autoref', 'cref', 'Cref', 'nameref', 'vref', 'labelcref'])
@@ -205,8 +249,16 @@ const LAYOUT: Record<string, number> = {
   vspace: 1, hspace: 1, addvspace: 1, enlargethispage: 1, thispagestyle: 1, pagestyle: 1, setlength: 2, addtolength: 2,
   par: 0, noindent: 0, indent: 0, smallskip: 0, medskip: 0, bigskip: 0, hfill: 0, vfill: 0, hfil: 0, vfil: 0,
   dotfill: 0, hrulefill: 0, newline: 0, linebreak: 0, nolinebreak: 0, nopagebreak: 0, centering: 0, raggedright: 0, raggedleft: 0,
+  pagenumbering: 1, setcounter: 2, addtocounter: 2, bibliographystyle: 1, definecolor: 3, colorlet: 2, hypersetup: 1, captionsetup: 1, setlist: 1,
+  addcontentsline: 3, markboth: 2, markright: 1, phantomsection: 0, sloppy: 0, fussy: 0, frenchspacing: 0, allowdisplaybreaks: 0, FloatBarrier: 0,
+  singlespacing: 0, onehalfspacing: 0, doublespacing: 0, flushbottom: 0, raggedbottom: 0, columnbreak: 0,
   strut: 0, leavevmode: 0, selectfont: 0, normalsize: 0, relax: 0, null: 0, break: 0, newpage: 0, clearpage: 0, cleardoublepage: 0, pagebreak: 0
 }
+/** \itemsep0pt, \parskip=4pt, \setlength\parindent{0pt}: lengths set without braces. */
+const LENGTH = /^\\(?:(?:itemsep|parskip|parindent|parsep|topsep|partopsep|leftmargin|rightmargin|tabcolsep|baselineskip|leftskip|rightskip)\s*=?\s*-?[\d.]+\s*(?:pt|em|ex|cm|mm|in|bp|pc|sp)\b|(?:setlength|addtolength)\s*\\[A-Za-z]+\s*(?=\{))/
+/** Lists LaTeX writes itself. The value is their number of brace arguments. */
+const CONTENTS: Record<string, number> = { tableofcontents: 0, listoffigures: 0, listoftables: 0, printbibliography: 0, bibliography: 1, printglossary: 0, printglossaries: 0, printindex: 0 }
+const LETTER_PARTS = new Set(['opening', 'closing', 'encl', 'cc', 'ps'])
 const PAGE_BREAKS = new Set(['newpage', 'clearpage', 'cleardoublepage', 'pagebreak'])
 const LINE_BREAKS = new Set(['newline', 'linebreak', 'par', 'break'])
 const FILLS = new Set(['hfill', 'hfil', 'dotfill', 'hrulefill'])
@@ -222,9 +274,64 @@ export const DECLARATIONS: Record<string, FormatStyle | null> = {
 /** LaTeX's size commands relative to the body text size. */
 export const SIZES: Record<string, number> = { tiny: 0.5, scriptsize: 0.7, footnotesize: 0.8, small: 0.9, large: 1.2, Large: 1.44, LARGE: 1.73, huge: 2.07, Huge: 2.49 }
 
-/** Today's date as \today prints it in English documents. */
-export function today(): string {
-  return new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })
+/** Sizes are kept within what reads well on screen. */
+export const clampSize = (size: number): number => Math.max(0.7, Math.min(size, 1.85))
+/** Declarations that undo others: \upshape ends italics. */
+const RESETS: Record<string, FormatStyle[]> = {
+  normalfont: ['bold', 'italic', 'emph', 'smallcaps', 'mono', 'sans'], mdseries: ['bold'], upshape: ['italic', 'emph', 'smallcaps'], rmfamily: ['mono', 'sans']
+}
+
+const NAMED_COLORS: Record<string, string> = {
+  black: '#000000', white: '#ffffff', red: '#ff0000', green: '#00ff00', blue: '#0000ff', cyan: '#00ffff', magenta: '#ff00ff', yellow: '#ffff00',
+  gray: '#808080', grey: '#808080', darkgray: '#404040', lightgray: '#bfbfbf', brown: '#bf8040', lime: '#bfff00', olive: '#808000', orange: '#ff8000',
+  pink: '#ffbfbf', purple: '#bf0040', teal: '#008080', violet: '#800080', navy: '#000080', maroon: '#800000'
+}
+
+const hex = (parts: number[]) => `#${parts.map((p) => Math.round(Math.max(0, Math.min(255, p))).toString(16).padStart(2, '0')).join('')}`
+
+/** An xcolor colour as #rrggbb: a name, a mix such as blue!40!black, or a value in a model. Null when unknown. */
+export function readColor(spec: string, model: string | undefined, colors: Record<string, string>): string | null {
+  const value = spec.trim()
+  const parts = value.split(',').map(Number)
+  if (model && model !== 'named') {
+    if (model === 'HTML') return /^[0-9a-fA-F]{6}$/.test(value) ? `#${value.toLowerCase()}` : null
+    if (parts.some((p) => !Number.isFinite(p))) return null
+    if (model === 'RGB' && parts.length === 3) return hex(parts)
+    if (model === 'rgb' && parts.length === 3) return hex(parts.map((p) => p * 255))
+    if (model === 'gray' && parts.length === 1) return hex([parts[0], parts[0], parts[0]].map((p) => p * 255))
+    if (model === 'cmyk' && parts.length === 4) return hex(parts.slice(0, 3).map((p) => 255 * (1 - Math.min(1, p + parts[3]))))
+    return null
+  }
+  const steps = value.split('!')
+  const named = (name: string) => (Object.hasOwn(colors, name) ? colors[name] : Object.hasOwn(NAMED_COLORS, name) ? NAMED_COLORS[name] : null)
+  let color = named(steps[0])
+  for (let k = 1; color && k < steps.length; k += 2) {
+    const share = Number(steps[k]) / 100
+    const other = steps[k + 1] === undefined ? '#ffffff' : named(steps[k + 1])
+    if (!other || !(share >= 0 && share <= 1)) return null
+    const channel = (c: string, n: number) => parseInt(c.slice(1 + 2 * n, 3 + 2 * n), 16)
+    const base: string = color
+    color = hex([0, 1, 2].map((n) => channel(base, n) * share + channel(other, n) * (1 - share)))
+  }
+  return color
+}
+
+const LOCALES: Record<string, string> = {
+  british: 'en-GB', UKenglish: 'en-GB', german: 'de-DE', ngerman: 'de-DE', nswissgerman: 'de-CH', swissgerman: 'de-CH', austrian: 'de-AT', naustrian: 'de-AT',
+  french: 'fr-FR', italian: 'it-IT', spanish: 'es-ES', dutch: 'nl-NL', portuguese: 'pt-PT'
+}
+
+/** The language of a document: the last one loaded with babel, American English without it. */
+function localeOf(preamble: string): string {
+  const babel = /\\usepackage\s*\[([^\]]*)\]\s*\{babel\}/.exec(preamble)?.[1] ?? /\\setdefaultlanguage\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}/.exec(preamble)?.[1] ?? ''
+  const names = babel.split(',').map((name) => name.trim())
+  const main = names.find((name) => name.startsWith('main='))?.slice(5) ?? names[names.length - 1]
+  return LOCALES[main] ?? 'en-US'
+}
+
+/** Today's date as \today prints it. */
+export function today(locale: string): string {
+  return new Date().toLocaleDateString(locale, { day: 'numeric', month: 'long', year: 'numeric' })
 }
 
 /** Index just past a balanced group starting at `start` (which must hold `open`), or -1. */
@@ -382,6 +489,55 @@ export function cleanMath(tex: string): string {
     .trim()
 }
 
+/** \newcommand{\R}{\mathbb{R}}, \newcommand\R{...}, \renewcommand, \def\R{...} */
+const DEFINITION = /\\(?:(?:re)?new|provide)command\*?\s*\{?\s*(\\[A-Za-z@]+)\s*\}?\s*(?:\[(\d)\])?\s*(?:\[([^\]]*)\])?\s*\{|\\def\s*(\\[A-Za-z@]+)\s*\{/
+
+/** Records a definition and returns where it ends, or -1. */
+function define(text: string, m: RegExpExecArray, doc: VisualDoc): number {
+  const start = m.index + m[0].length - 1
+  const e = groupEnd(text, start)
+  if (e === -1) return -1
+  const name = m[1] ?? m[4]
+  const body = text.slice(start + 1, e - 1)
+  doc.macros[name] = body
+  doc.commands[name.slice(1)] = { args: Number(m[2] ?? 0), optional: m[3], body }
+  return e
+}
+
+/**
+ * What a command prints when it is a heading of the document's own, such as
+ * \newcommand{\cvsection}[1]{\vspace{6pt}{\large\bfseries #1}\par\hrule}: only its
+ * argument, with formatting around it and perhaps a line below.
+ */
+function ownHeading(name: string, command: UserCommand, colors: Record<string, string>): { level: number; rule: boolean; color?: string } | null {
+  if (command.args !== 1 || command.optional !== undefined || !/section|heading|title/i.test(name)) return null
+  const body = command.body.replace(/(^|[^\\])%[^\n]*/g, '$1')
+  const rest = body
+    .replace(/\\(?:vspace|hspace|addvspace|color|textcolor|setlength|addtolength|fontsize|rule|phantomsection|needspace|hrule|titlerule|noindent|nopagebreak)\*?(?![A-Za-z])(?:\s*\[[^\]]*\])*(?:\s*\{(?!\s*#1)[^{}#]*\})*/g, '')
+    .replace(/\\vskip\s*-?[\d.]+\s*[a-z]{2}/g, '')
+    .replace(/\\(?:sub)*section\*?/g, '')
+    .replace(/\\([A-Za-z]+)\*?/g, (all, command: string) => (Object.hasOwn(FORMAT, command) || Object.hasOwn(DECLARATIONS, command) || Object.hasOwn(SIZES, command) || LAYOUT[command] === 0 ? '' : all))
+    .replace(/\\\\(?:\[[^\]]*\])?|[{}\s]/g, '')
+  if (rest !== '#1') return null
+  const color = /\\(?:text)?color\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}/.exec(body)
+  return {
+    level: /subsub/i.test(name) ? 4 : /sub/i.test(name) ? 3 : 2,
+    rule: /\\(?:hrule|titlerule|hrulefill)\b|\\rule\s*(?:\[[^\]]*\])?\s*\{\s*\\(?:text|line|column)width/.test(body),
+    color: (color && readColor(color[2], color[1], colors)) ?? undefined
+  }
+}
+
+/** True for a command that only starts or ends a list, or adds space: \newcommand{\listStart}{\begin{itemize}[leftmargin=*]}. */
+function printsNothing(command: UserCommand): boolean {
+  if (command.args || !command.body.trim()) return false
+  return command.body
+    .replace(/(^|[^\\])%[^\n]*/g, '$1')
+    .replace(/\\(?:begin|end)\s*\{(?:itemize|enumerate|description)\*?\}(?:\s*\[(?:[^\]{}]|\{[^{}]*\})*\])?/g, '')
+    .replace(/\\(?:vspace|addvspace|setlength|addtolength)\*?(?:\s*\{[^{}]*\}|\s*\\[A-Za-z]+(?=\s*\{))+/g, '')
+    .replace(/\\(?:smallskip|medskip|bigskip|par|noindent|relax)(?![A-Za-z])/g, '')
+    .trim() === ''
+}
+
 function parsePreamble(text: string, doc: VisualDoc, from: number, to: number): void {
   const pre = text.slice(from, to)
   const grab = (cmd: string): string | undefined => {
@@ -395,17 +551,23 @@ function parsePreamble(text: string, doc: VisualDoc, from: number, to: number): 
   doc.author ??= grab('author')
   doc.date ??= grab('date')
 
-  // \newcommand{\R}{\mathbb{R}}, \newcommand\R{...}, \renewcommand, \def\R{...}
-  const macro = /\\(?:re)?newcommand\*?\s*\{?\s*(\\[A-Za-z@]+)\s*\}?\s*(?:\[(\d)\])?\s*(?:\[[^\]]*\])?\s*\{|\\def\s*(\\[A-Za-z@]+)\s*\{/g
   let m: RegExpExecArray | null
-  while ((m = macro.exec(pre))) {
-    const start = m.index + m[0].length - 1
-    const e = groupEnd(pre, start)
-    if (e === -1) continue
-    doc.macros[m[1] ?? m[3]] = pre.slice(start + 1, e - 1)
-  }
+  const definitions = new RegExp(DEFINITION, 'g')
+  while ((m = definitions.exec(pre))) define(pre, m, doc)
   const op = /\\DeclareMathOperator(\*?)\s*\{\s*(\\[A-Za-z]+)\s*\}\s*\{([^}]*)\}/g
   while ((m = op.exec(pre))) doc.macros[m[2]] = m[1] ? `\\operatorname*{${m[3]}}` : `\\operatorname{${m[3]}}`
+
+  for (const c of pre.matchAll(/\\definecolor\s*\{([^}]*)\}\s*\{([^}]*)\}\s*\{([^}]*)\}|\\colorlet\s*\{([^}]*)\}\s*\{([^}]*)\}/g)) {
+    const color = c[1] === undefined ? readColor(c[5], undefined, doc.colors) : readColor(c[3], c[2].trim(), doc.colors)
+    if (color) doc.colors[(c[1] ?? c[4]).trim()] = color
+  }
+  doc.locale = localeOf(pre)
+  // titlesec: \titleformat{\section}{...}[\titlerule]
+  const format = /\\titleformat\*?\s*\{?\s*\\section\s*\}?[^\n]*(?:\n[ \t{}[\]][^\n]*)*/.exec(pre)?.[0]
+  doc.sectionRule = format !== undefined && /\\titlerule|\\hrule|\\rule\b/.test(format)
+  if (/\\documentclass\s*(?:\[[^\]]*\])?\s*\{letter\}/.test(pre)) {
+    doc.letter = { address: grab('address'), signature: grab('signature'), name: grab('name') }
+  }
 
   const gp = /\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}/.exec(pre)
   if (gp) doc.graphicsPaths = [...gp[1].matchAll(/\{([^}]*)\}/g)].map((x) => x[1])
@@ -564,12 +726,13 @@ function toCell(raw: string): TableCell {
 }
 
 /** Reads `{\bfseries\large ...}`: a group that opens with font declarations. */
-function readDeclarations(text: string, open: number, baseSize: number): Extract<VNode, { kind: 'styled' }> | null {
+function readDeclarations(text: string, open: number, baseSize: number, colors: Record<string, string>): Extract<VNode, { kind: 'styled' }> | null {
   // Most groups do not start with a command; look before searching for the end.
   if (!/^\{\s*\\[A-Za-z]/.test(text.slice(open, open + 60))) return null
   const end = groupEnd(text, open)
   if (end === -1) return null
   let align: Align | undefined
+  let color: string | undefined
   const styles: FormatStyle[] = []
   let size: number | undefined
   let i = open + 1
@@ -586,6 +749,12 @@ function readDeclarations(text: string, open: number, baseSize: number): Extract
       align = ALIGNMENTS[name] ?? align
     } else if (Object.hasOwn(SIZES, name)) {
       size = SIZES[name]
+    } else if (name === 'color') {
+      const a = readArgs(text, to, 1, 1)
+      const value = a && readColor(text.slice(a.args[0].from, a.args[0].to), a.options[0] && text.slice(a.options[0].from, a.options[0].to).trim(), colors)
+      if (!a || !value) break
+      color = value
+      to = a.end
     } else if (name === 'fontsize') {
       const a = readArgs(text, to, 2, 0)
       if (!a) break
@@ -599,7 +768,12 @@ function readDeclarations(text: string, open: number, baseSize: number): Extract
   if (!found) return null
   // Text starts after the declarations and the space that ends them.
   const contentFrom = i + (/^\s*/.exec(text.slice(i, i + 200))![0].length)
-  return { kind: 'styled', from: open, to: end, contentFrom: Math.min(contentFrom, end - 1), contentTo: end - 1, styles, size, align }
+  return { kind: 'styled', from: open, to: end, contentFrom: Math.min(contentFrom, end - 1), contentTo: end - 1, styles, size, align, color }
+}
+
+/** Where the text after a declaration starts: TeX drops the space that ends a command. */
+function declarationEnd(text: string, pos: number): number {
+  return pos + (text.startsWith('{}', pos) ? 2 : /^[ \t]*/.exec(text.slice(pos, pos + 80))![0].length)
 }
 
 /** The end of the space after a line break inside a line, or 0 when no text follows on that line. */
@@ -647,7 +821,7 @@ function listMarker(kind: ListKind, options: string | undefined, n: number): str
 }
 
 export function parseVisual(text: string): VisualDoc {
-  const doc: VisualDoc = { nodes: [], preamble: null, macros: {}, graphicsPaths: [], verbatim: [] }
+  const doc: VisualDoc = { nodes: [], preamble: null, commands: {}, colors: {}, macros: {}, graphicsPaths: [], verbatim: [], unknown: [], indents: [], sectionRule: false, locale: 'en-US' }
   const nodes = doc.nodes
   const n = text.length
 
@@ -667,6 +841,30 @@ export function parseVisual(text: string): VisualDoc {
   const baseSize = Number(/\\documentclass\s*\[[^\]]*?\b(1[012])pt\b/.exec(text.slice(0, start || 2000))?.[1] ?? 10)
   const lists: { kind: ListKind; count: number; options?: string }[] = []
   const floats: { name: string; from: number; bodyFrom: number }[] = []
+  // Groups and environments, which end the declarations made in them.
+  type Declaration = Extract<VNode, { kind: 'declare' }>
+  interface Scope { env?: string; argument?: boolean; base: number; size: number; open: Declaration[] }
+  const scopes: Scope[] = [{ base: 1, size: 1, open: [] }]
+  const scope = () => scopes[scopes.length - 1]
+  const enter = (env?: string, size = scope().size) => void scopes.push({ env, base: size, size, open: [] })
+  // Where the next argument of a command that stays in view would start; its braces stay too.
+  let argument = -1
+  const leave = (at: number) => {
+    const closed = scopes.pop()!
+    for (const d of closed.open) d.scopeTo = at
+    if (closed.argument) argument = at + 1
+  }
+  const replaceDeclarations = (at: number, which: (d: Declaration) => boolean) => {
+    const s = scope()
+    for (const d of s.open) if (which(d)) d.scopeTo = at
+    s.open = s.open.filter((d) => !which(d))
+  }
+  const declare = (d: Omit<Declaration, 'kind' | 'scopeTo'>) => {
+    const node: Declaration = { kind: 'declare', ...d, scopeTo: n }
+    nodes.push(node)
+    scope().open.push(node)
+  }
+  const option = (a: Args): string | undefined => a.options[0] && text.slice(a.options[0].from, a.options[0].to).trim()
 
   let i = start
   while (i < n) {
@@ -686,9 +884,28 @@ export function parseVisual(text: string): VisualDoc {
         i = bracedAcc.end
         continue
       }
-      const styled = readDeclarations(text, i, baseSize)
+      const styled = readDeclarations(text, i, baseSize, doc.colors)
+      if (styled?.size) styled.scale = clampSize(styled.size) / clampSize(scope().size)
+      const own = i === argument
       if (styled) nodes.push(styled)
+      else if (!own) {
+        const end = groupEnd(text, i)
+        if (end !== -1) nodes.push({ kind: 'styled', from: i, to: end, contentFrom: i + 1, contentTo: end - 1, styles: [] })
+      }
+      enter(undefined, styled?.size)
+      scope().argument = own
       i = styled ? styled.contentFrom : i + 1
+      continue
+    }
+
+    if (c === '[' && i === argument) {
+      const end = groupEnd(text, i, '[', ']')
+      if (end !== -1) argument = end
+    }
+
+    if (c === '}') {
+      if (scopes.length > 1 && scope().env === undefined) leave(i)
+      i++
       continue
     }
 
@@ -759,17 +976,19 @@ export function parseVisual(text: string): VisualDoc {
           continue
         }
       }
-      if (base in SECTION_LEVEL) {
+      if (Object.hasOwn(SECTION_LEVEL, base)) {
         const a = readArgs(text, after, 1, 1)
         if (a) {
           nodes.push({ kind: 'section', level: SECTION_LEVEL[base], from: i, to: a.end, contentFrom: a.args[0].from, contentTo: a.args[0].to })
+          enter()
           i = a.args[0].from
           continue
         }
-      } else if (base in FORMAT) {
+      } else if (Object.hasOwn(FORMAT, base)) {
         const a = readArgs(text, after, 1, 0)
         if (a) {
           nodes.push({ kind: 'format', style: FORMAT[base], from: i, to: a.end, contentFrom: a.args[0].from, contentTo: a.args[0].to })
+          enter()
           i = a.args[0].from
           continue
         }
@@ -777,7 +996,17 @@ export function parseVisual(text: string): VisualDoc {
         const a = readArgs(text, after, 1, 1)
         if (a) {
           nodes.push({ kind: base, from: i, to: a.end, contentFrom: a.args[0].from, contentTo: a.args[0].to })
+          enter()
           i = a.args[0].from
+          continue
+        }
+      } else if (base === 'textcolor') {
+        const a = readArgs(text, after, 2, 1)
+        const color = a && readColor(text.slice(a.args[0].from, a.args[0].to), option(a), doc.colors)
+        if (a && color) {
+          nodes.push({ kind: 'color', from: i, to: a.end, contentFrom: a.args[1].from, contentTo: a.args[1].to, color })
+          enter()
+          i = a.args[1].from
           continue
         }
       } else if (base === 'href') {
@@ -786,6 +1015,7 @@ export function parseVisual(text: string): VisualDoc {
         if (a) {
           const [label] = a.args
           nodes.push({ kind: 'link', from: i, to: a.end, url: text.slice(url.from, url.to).replace(/\\([%#&_~])/g, '$1'), contentFrom: label.from, contentTo: label.to })
+          enter()
           i = label.from
           continue
         }
@@ -931,6 +1161,7 @@ export function parseVisual(text: string): VisualDoc {
               i = a.end
               continue
             }
+            enter(env)
             const isList = LISTS.has(envBase)
             // Theorem-like environments take an optional title: \begin{theorem}[Pythagoras]
             let to = a.end
@@ -963,6 +1194,12 @@ export function parseVisual(text: string): VisualDoc {
             }
             nodes.push({ kind: 'begin', name: env, from: i, to, title, list: isList })
             i = to
+            const recipient = env === 'letter' ? readArgs(text, to, 1, 0) : null
+            if (recipient) {
+              nodes.push({ kind: 'letter', part: 'to', from: recipient.args[0].from - 1, to: recipient.end, contentFrom: recipient.args[0].from, contentTo: recipient.args[0].to })
+              enter()
+              i = recipient.args[0].from
+            }
             continue
           } else {
             if (env === 'document') {
@@ -972,6 +1209,8 @@ export function parseVisual(text: string): VisualDoc {
             }
             const isList = LISTS.has(envBase)
             if (isList) lists.pop()
+            const at = scopes.findLastIndex((s) => s.env === env)
+            while (at > 0 && scopes.length > at) leave(i)
             const fl = floats.length && floats[floats.length - 1].name === env ? floats.pop() : undefined
             if (fl) nodes.push({ kind: 'float', name: env, from: fl.from, to: a.end, bodyFrom: fl.bodyFrom, bodyTo: i })
             nodes.push({ kind: 'end', name: env, from: i, to: a.end, list: isList })
@@ -979,11 +1218,105 @@ export function parseVisual(text: string): VisualDoc {
             continue
           }
         }
+      } else if (base === 'newcommand' || base === 'renewcommand' || base === 'providecommand' || base === 'def') {
+        const m = DEFINITION.exec(text.slice(i, i + 200))
+        const end = m && m.index === 0 ? define(text.slice(i), m, doc) : -1
+        if (end !== -1) {
+          nodes.push({ kind: 'layout', from: i, to: i + end })
+          i += end
+          continue
+        }
+      } else if (Object.hasOwn(doc.commands, base)) {
+        const command = doc.commands[base]
+        const a = readArgs(text, after, command.args - (command.optional === undefined ? 0 : 1), command.optional === undefined ? 0 : 1)
+        const heading = a && ownHeading(base, command, doc.colors)
+        if (heading) {
+          nodes.push({ kind: 'section', from: i, to: a.end, contentFrom: a.args[0].from, contentTo: a.args[0].to, ...heading })
+          enter()
+          i = a.args[0].from
+          continue
+        }
+        if (a) {
+          const args = a.args.map((r) => text.slice(r.from, r.to))
+          if (command.optional !== undefined) args.unshift(option(a) ?? command.optional)
+          // White space after a command without arguments belongs to the text.
+          const to = command.args ? a.end : after + (text.startsWith('{}', after) ? 2 : 0)
+          if (printsNothing(command)) {
+            nodes.push({ kind: 'layout', from: i, to })
+            for (const m of command.body.matchAll(/\\(begin|end)\s*\{(\w+)\}(?:\s*\[((?:[^\]{}]|\{[^{}]*\})*)\])?/g)) {
+              if (m[1] === 'begin') lists.push({ kind: m[2] as ListKind, count: 0, options: m[3] })
+              else lists.pop()
+            }
+          } else {
+            const list = lists[lists.length - 1]
+            const item = list !== undefined && /\\item(?![A-Za-z])/.test(command.body)
+            if (item) list.count++
+            nodes.push({ kind: 'macro', name: base, from: i, to, args, marker: item ? listMarker(list.kind, list.options, list.count) : undefined })
+          }
+          i = to
+          continue
+        }
+      } else if (LETTER_PARTS.has(base)) {
+        const a = readArgs(text, after, 1, 0)
+        if (a) {
+          nodes.push({ kind: 'letter', part: base, from: i, to: a.end, contentFrom: a.args[0].from, contentTo: a.args[0].to })
+          enter()
+          i = a.args[0].from
+          continue
+        }
+      } else if (Object.hasOwn(CONTENTS, base)) {
+        const a = readArgs(text, after, CONTENTS[base], 1)
+        const detail = a && (CONTENTS[base] ? text.slice(a.args[0].from, a.args[0].to).trim() : /title\s*=\s*\{?([^},]*)/.exec(option(a) ?? '')?.[1])
+        // Without arguments the command ends at its name, not after the space that follows.
+        const to = a && (CONTENTS[base] || a.options.length) ? a.end : after
+        if (a) {
+          nodes.push({ kind: 'contents', name: base, detail: detail || undefined, from: i, to })
+          i = to
+          continue
+        }
+      } else if (Object.hasOwn(SIZES, base) || base === 'normalsize' || base === 'fontsize') {
+        const a = base === 'fontsize' ? readArgs(text, after, 2, 0) : null
+        const pt = a ? parseFloat(text.slice(a.args[0].from, a.args[0].to)) : 0
+        const size = base === 'fontsize' ? pt / baseSize : (SIZES[base] ?? 1)
+        if (size > 0) {
+          const to = declarationEnd(text, a ? a.end : after)
+          replaceDeclarations(i, (d) => d.scale !== undefined)
+          declare({ name: base, from: i, to, scale: clampSize(size) / clampSize(scope().base) })
+          scope().size = size
+          i = to
+          continue
+        }
+      } else if (Object.hasOwn(DECLARATIONS, base) && !Object.hasOwn(ALIGNMENTS, base) && base !== 'selectfont') {
+        const to = declarationEnd(text, after)
+        const ends = RESETS[base]
+        if (ends) replaceDeclarations(i, (d) => d.style !== undefined && ends.includes(d.style))
+        const style = DECLARATIONS[base] ?? undefined
+        if (style) declare({ name: base, from: i, to, style })
+        else nodes.push({ kind: 'layout', from: i, to })
+        i = to
+        continue
+      } else if (base === 'color') {
+        const a = readArgs(text, after, 1, 1)
+        const color = a && readColor(text.slice(a.args[0].from, a.args[0].to), option(a), doc.colors)
+        if (a && color) {
+          const to = declarationEnd(text, a.end)
+          replaceDeclarations(i, (d) => d.color !== undefined)
+          declare({ name: base, from: i, to, color })
+          i = to
+          continue
+        }
+      } else if (LENGTH.test(text.slice(i, i + 60))) {
+        const m = LENGTH.exec(text.slice(i, i + 60))!
+        const group = groupEnd(text, i + m[0].length)
+        const to = group === -1 ? i + m[0].length : group
+        nodes.push({ kind: 'layout', from: i, to })
+        i = to
+        continue
       } else if (Object.hasOwn(SYMBOLS, base) || base === 'today') {
         // \LaTeX{} and \LaTeX\ both end the macro.
         let to = after
         if (text.startsWith('{}', to)) to += 2
-        nodes.push({ kind: 'symbol', from: i, to, text: base === 'today' ? today() : SYMBOLS[base] })
+        nodes.push({ kind: 'symbol', from: i, to, text: base === 'today' ? today(doc.locale) : SYMBOLS[base] })
         i = to
         continue
       } else if (Object.hasOwn(LAYOUT, base)) {
@@ -1010,6 +1343,8 @@ export function parseVisual(text: string): VisualDoc {
           continue
         }
       }
+      doc.unknown.push({ from: i, to: after })
+      argument = after + /^[ \t]*/.exec(text.slice(after, after + 20))![0].length
       i = after
       continue
     }
@@ -1028,6 +1363,11 @@ export function parseVisual(text: string): VisualDoc {
     }
     i++
   }
+
+  while (scopes.length) leave(n)
+  const indent = /^[ \t]+/gm
+  indent.lastIndex = start
+  for (let m = indent.exec(text); m; m = indent.exec(text)) doc.indents.push({ from: m.index, to: m.index + m[0].length })
 
   // Floats are emitted when they close; keep the list in document order.
   nodes.sort((a, b) => a.from - b.from || b.to - a.to)

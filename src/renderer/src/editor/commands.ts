@@ -31,7 +31,12 @@ function run(view: EditorView, spec: TransactionSpec | null): void {
 const SAME_STYLE: Record<string, string[]> = { textbf: ['bold'], textit: ['italic', 'emph'] }
 
 /** Nodes \textbf{...} may not contain; formatting goes around them instead. */
-const BARRIERS = new Set<VNode['kind']>(['item', 'begin', 'end', 'comment', 'table', 'include', 'maketitle', 'rule', 'drawing'])
+const BARRIERS = new Set<VNode['kind']>(['item', 'begin', 'end', 'comment', 'table', 'include', 'maketitle', 'rule', 'drawing', 'contents', 'declare'])
+/** Commands of the document's own may hold whole paragraphs, so they count too. */
+const isBarrier = (n: VNode) => BARRIERS.has(n.kind) || (n.kind === 'macro' && n.args.length > 0)
+
+/** What separates the cells of a table, and the ends of the table itself. Other escapes match so that \& is not taken for &. */
+const TABLE_MARKUP = /\\(?:begin|end)\s*\{[^}]*\}(?:\s*\[[^\]]*\]|\s*\{(?:[^{}]|\{[^{}]*\})*\})*|\\\\(?:\s*\[[^\]]*\])?|\\(?:hline|cline|toprule|midrule|bottomrule|cmidrule)\b(?:\([^)]*\))?(?:\{[^}]*\})?|\\[\s\S]|&/g
 
 /** `{...}` groups between two positions, with the command they belong to. */
 function braceGroups(text: string, from: number, to: number): { open: number; close: number; start: number }[] {
@@ -84,12 +89,10 @@ function planFormat(state: EditorState, parse: VisualDoc, cmd: string, range: Sp
     // At the end of bold text, the command stops the bold rather than undoing it.
     if (own && c === own.contentTo && own.contentTo > own.contentFrom) return { ...keep, select: () => ({ from: own.to, to: own.to }) }
     if (own) return { changes: unwrap(own), select: (map) => ({ from: map(c, 1), to: map(c, 1) }) }
-    for (const n of parse.nodes) {
-      if (n.from >= c) break
-      if (n.to <= c || n.kind === 'float' || n.kind === 'table') continue
-      const w = n.kind === 'math' ? null : wrapperOf(n, slice)
-      if (!w || c < w.contentFrom || c > w.contentTo) return null
-    }
+    if (outsideMarkup(state, parse, c) !== c || parse.nodes.some((n) => (n.kind === 'math' || n.kind === 'comment') && n.from < c && n.to > c)) return null
+    // Text before the first \item of a list is an error.
+    const mark = parse.nodes.findLast((n) => n.from < c && (n.kind === 'begin' || n.kind === 'end' || n.kind === 'item'))
+    if (mark?.kind === 'begin' && mark.list) return null
     const line = state.doc.lineAt(c)
     const word = proseWordTokens(line.text).find((t) => line.from + t.from < c && c < line.from + t.to)
     if (word) {
@@ -120,6 +123,8 @@ function planFormat(state: EditorState, parse: VisualDoc, cmd: string, range: Sp
   const top = Math.max(0, text.lastIndexOf('\n\n', from))
   const bottom = text.indexOf('\n\n', to)
   const groups = braceGroups(text, top, bottom === -1 ? text.length : bottom)
+  // Command names and escapes, which a selection may end in the middle of.
+  const names = [...slice(top, bottom === -1 ? text.length : bottom).matchAll(/\\(?:[A-Za-z@]+\*?|[\s\S])/g)].map((m) => ({ from: top + m.index, to: top + m.index + m[0].length }))
   const wrappers = parse.nodes.filter((n) => n.kind !== 'math' && n.to > top).flatMap((n) => wrapperOf(n, slice) ?? [])
   const known = new Set(wrappers.map((w) => w.contentFrom - 1))
   for (let again = true; again; ) {
@@ -139,8 +144,10 @@ function planFormat(state: EditorState, parse: VisualDoc, cmd: string, range: Sp
         if ((from > w.from && from < w.contentFrom) || (to > w.from && to < w.contentFrom) || (to > w.contentTo && to < w.to) || (from > w.contentTo && from < w.to)) grow(w)
       } else if (n.kind !== 'table' && n.kind !== 'float' && n.kind !== 'begin' && n.kind !== 'end' && n.kind !== 'comment') grow(n)
     }
+    for (const m of names) if ((from > m.from && from < m.to) || (to > m.from && to < m.to)) grow(m)
     for (const g of groups) {
       if (known.has(g.open)) continue
+      if ((to > g.start && to <= g.open) || (from > g.start && from <= g.open)) grow({ from: g.start, to: g.close + 1 })
       const opens = g.open >= from && g.open < to
       const closes = g.close >= from && g.close < to
       if (opens !== closes) grow({ from: g.start, to: g.close + 1 })
@@ -156,16 +163,17 @@ function planFormat(state: EditorState, parse: VisualDoc, cmd: string, range: Sp
   for (const n of parse.nodes) {
     if (!intersects(n, area)) continue
     if (n.kind === 'table' && contains(n, area)) {
-      for (const m of slice(from, to).matchAll(/\\\\(?:\s*\[[^\]]*\])?|\\[A-Za-z]*(?:rule|line)\b(?:\([^)]*\))?(?:\{[^}]*\})?|\\[\s\S]|&/g)) {
-        if (/^(?:\\\\|&|\\[A-Za-z])/.test(m[0]) && !(m[0].length === 2 && /\\[A-Za-z]/.test(m[0]))) barriers.push({ from: from + m.index, to: from + m.index + m[0].length })
+      for (const m of slice(n.from, n.to).matchAll(TABLE_MARKUP)) {
+        const mark = { from: n.from + m.index, to: n.from + m.index + m[0].length }
+        if ((/^(?:\\\\|&)/.test(m[0]) || m[0].length > 2) && intersects(mark, area)) barriers.push(mark)
       }
-    } else if (BARRIERS.has(n.kind) || (n.kind === 'math' && n.display)) {
+    } else if (isBarrier(n) || (n.kind === 'math' && n.display)) {
       if (contains(n, area)) return null
       barriers.push({ from: n.from, to: n.to })
     }
   }
   const inner = wrappers.filter((w) => intersects(w, area))
-  const structural = new Set(parse.nodes.filter((n) => n.kind === 'section' || n.kind === 'caption' || n.kind === 'verb').map((n) => n.from))
+  const structural = new Set(parse.nodes.filter((n) => n.kind === 'section' || n.kind === 'caption' || n.kind === 'verb' || n.kind === 'letter').map((n) => n.from))
   for (let again = true; again; ) {
     again = false
     for (const w of [...inner]) {
@@ -337,7 +345,7 @@ export function headingSpec(state: EditorState, cmd: string): TransactionSpec | 
       return { changes: lifted.changes, selection: lifted.selection }
     }
     // Only ordinary lines of text can become headings.
-    if (nodes.some((n) => n.kind === 'begin' || n.kind === 'end' || n.kind === 'table' || n.kind === 'float' || n.kind === 'include' || n.kind === 'maketitle' || (n.kind === 'math' && n.display))) continue
+    if (nodes.some((n) => n.kind === 'begin' || n.kind === 'end' || n.kind === 'section' || n.kind === 'letter' || n.kind === 'macro' || n.kind === 'contents' || n.kind === 'table' || n.kind === 'float' || n.kind === 'include' || n.kind === 'maketitle' || (n.kind === 'math' && n.display))) continue
     if (parse.preamble && line.from <= parse.preamble.to) continue
     const from = line.from + /^\s*/.exec(line.text)![0].length
     let to = nodes.find((n) => n.kind === 'comment')?.from ?? line.to
@@ -479,6 +487,25 @@ function bodyPosition(state: EditorState, parse: VisualDoc, pos: number): number
   return !parse.preamble || pos > parse.preamble.to ? pos : bodyStart(state, parse)
 }
 
+/** Moves a position out of a command's own source, such as \end{ite|mize}, where nothing can go. */
+function outsideMarkup(state: EditorState, parse: VisualDoc, pos: number): number {
+  let out = parse.unknown.find((n) => n.from < pos && n.to > pos)?.to ?? pos
+  for (const n of parse.nodes) {
+    if (n.from >= out || n.to <= out || n.kind === 'float' || n.kind === 'math' || n.kind === 'comment') continue
+    if (n.kind === 'table') {
+      const source = state.sliceDoc(n.from, n.to)
+      const head = /^\\begin\s*\{[^}]*\}(?:\s*\[[^\]]*\]|\s*\{(?:[^{}]|\{[^{}]*\})*\})*/.exec(source)?.[0].length ?? 0
+      if (out < n.from + head || out > n.from + source.lastIndexOf('\\end')) out = n.to
+      continue
+    }
+    const w = wrapperOf(n, (a, b) => state.sliceDoc(a, b))
+    if (!w) out = n.to
+    else if (out < w.contentFrom) out = w.contentFrom
+    else if (out > w.contentTo) out = w.to
+  }
+  return out
+}
+
 /** Moves a position out of tables, figures and equations, which cannot hold another block. */
 function outsideBlocks(parse: VisualDoc, pos: number): number {
   let out = pos
@@ -513,7 +540,7 @@ function inlineText(state: EditorState, parse: VisualDoc, range: Span, math: boo
   const text = state.sliceDoc(range.from, range.to)
   if (/\n[ \t]*\n/.test(text) || groupEnd(`{${text}}`, 0) !== text.length + 2) return null
   if (math && /(^|[^\\])[$%]/.test(text)) return null
-  const clash = parse.nodes.some((n) => intersects(n, range) && (BARRIERS.has(n.kind) || n.kind === 'section' || n.kind === 'float' || n.kind === 'math' || (!math && n.kind === 'link') || !contains(range, n)) && !(wrapperOf(n, (a, b) => state.sliceDoc(a, b)) && 'contentFrom' in n && n.contentFrom <= range.from && n.contentTo >= range.to))
+  const clash = parse.nodes.some((n) => intersects(n, range) && (isBarrier(n) || n.kind === 'section' || n.kind === 'float' || n.kind === 'math' || (!math && n.kind === 'link') || !contains(range, n)) && !(wrapperOf(n, (a, b) => state.sliceDoc(a, b)) && 'contentFrom' in n && n.contentFrom <= range.from && n.contentTo >= range.to))
   return clash ? null : text
 }
 
@@ -536,8 +563,9 @@ export function mathSpec(state: EditorState, display: boolean): TransactionSpec 
 }
 
 function bodyRange(state: EditorState, parse: VisualDoc, range: Span, block: boolean): Span {
-  const to = bodyPosition(state, parse, range.to)
-  const from = Math.min(bodyPosition(state, parse, range.from), to)
+  const empty = range.from === range.to
+  const to = bodyPosition(state, parse, empty ? outsideMarkup(state, parse, range.to) : range.to)
+  const from = empty ? to : Math.min(bodyPosition(state, parse, range.from), to)
   const out = block ? outsideBlocks(parse, to) : to
   return out === to ? { from, to } : { from: out, to: out }
 }

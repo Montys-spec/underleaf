@@ -1,7 +1,7 @@
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import { matchBracedLatexAccent, matchLatexAccent, matchLatexSpecialLetter } from '@shared/latexAccents'
-import { cssLength, DECLARATIONS, ESCAPES, type FormatStyle, groupEnd, parseVisual, SIZES, SYMBOLS, today } from '@shared/visualParse'
+import { clampSize, cssLength, DECLARATIONS, ESCAPES, type FormatStyle, groupEnd, parseVisual, readColor, SIZES, SYMBOLS, today, type UserCommand } from '@shared/visualParse'
 
 const mathCache = new Map<string, string>()
 
@@ -48,6 +48,10 @@ export function renderMath(tex: string, display: boolean, macros: Record<string,
 export interface RenderContext {
   /** Math macros, for KaTeX. */
   macros: Record<string, string>
+  /** Commands and colours the document defines. */
+  commands: Record<string, UserCommand>
+  colors: Record<string, string>
+  locale: string
   /** Changes whenever anything in the context does. */
   key: string
 }
@@ -74,14 +78,14 @@ const INLINE_TAGS: Record<string, [string, string]> = {
 
 /** Commands that print one of their arguments: which one, counted from 1. */
 const TEXT_ARGUMENT: Record<string, number> = {
-  textcolor: 2, colorbox: 2, fcolorbox: 3, parbox: 2, raisebox: 2, multirow: 3, resizebox: 3, scalebox: 2, rotatebox: 2,
+  colorbox: 2, fcolorbox: 3, parbox: 2, raisebox: 2, multirow: 3, resizebox: 3, scalebox: 2, rotatebox: 2,
   makebox: 1, framebox: 1, fbox: 1, mbox: 1, hbox: 1, textrm: 1, textnormal: 1, textmd: 1, textup: 1, shortstack: 1,
-  caption: 1, hyperref: 1, adjustbox: 2, makecell: 1
+  caption: 1, hyperref: 1, texorpdfstring: 1, adjustbox: 2, makecell: 1
 }
 
 /** Commands that print nothing, with their number of arguments. */
 const SILENT: Record<string, number> = {
-  label: 1, index: 1, vspace: 1, phantom: 1, hphantom: 1, vphantom: 1, cellcolor: 1, rowcolor: 1, columncolor: 1, color: 1, setlength: 2, addtolength: 2,
+  label: 1, index: 1, vspace: 1, phantom: 1, hphantom: 1, vphantom: 1, cellcolor: 1, rowcolor: 1, columncolor: 1, setlength: 2, addtolength: 2,
   strut: 0, noindent: 0, centering: 0, raggedright: 0, raggedleft: 0, hline: 0, arraybackslash: 0, relax: 0, null: 0, leavevmode: 0,
   smallskip: 0, medskip: 0, bigskip: 0, selectfont: 0, protect: 0, vfill: 0, maketitle: 0, nolinebreak: 0, nopagebreak: 0
 }
@@ -94,7 +98,11 @@ const DECLARATION_STYLE: Record<FormatStyle, string> = {
   mono: 'font-family:var(--mono)',
   smallcaps: 'font-variant:small-caps',
   sans: 'font-family:var(--visual-sans)',
-  strike: 'text-decoration:line-through'
+  strike: 'text-decoration:line-through',
+  super: 'vertical-align:super;font-size:0.75em',
+  sub: 'vertical-align:sub;font-size:0.75em',
+  upper: 'text-transform:uppercase',
+  plain: ''
 }
 
 const REFERENCE = /^(?:ref|eqref|cref|Cref|autoref|pageref|nameref|vref)$/
@@ -106,6 +114,19 @@ export interface Rendered {
   complete: boolean
 }
 
+const snippets = new Map<string, Rendered>()
+/** How many of the document's own commands one snippet may still expand; they can call each other. */
+let budget = 0
+
+/** Replaces #1, #2... in a command's definition by its arguments. */
+export function expand(command: UserCommand, args: string[]): string {
+  return command.body.replace(/(\\[A-Za-z]+)?#(\d)/g, (_, before = '', d: string) => {
+    const arg = args[Number(d) - 1] ?? ''
+    // \small#1 stays a command of its own.
+    return before + (before && /^[A-Za-z]/.test(arg) ? ' ' : '') + arg
+  })
+}
+
 /** Turns a short piece of LaTeX (a caption, a table cell, a title) into HTML. */
 export function renderInline(tex: string, ctx: RenderContext): string {
   return renderSnippet(tex, ctx).html
@@ -115,7 +136,19 @@ export function renderInline(tex: string, ctx: RenderContext): string {
  * Renders a snippet and says whether all of it was understood. Formatting becomes tags and
  * math is rendered; a command this does not know stays readable as source, never dropped.
  */
-export function renderSnippet(tex: string, ctx: RenderContext, depth = 0): Rendered {
+export function renderSnippet(tex: string, ctx: RenderContext): Rendered {
+  const key = `${ctx.key}\0${tex}`
+  let done = snippets.get(key)
+  if (!done) {
+    budget = 100
+    done = render(tex, ctx, 0)
+    if (snippets.size > 1000) snippets.clear()
+    snippets.set(key, done)
+  }
+  return done
+}
+
+function render(tex: string, ctx: RenderContext, depth: number): Rendered {
   let out = ''
   let complete = true
   let i = 0
@@ -127,7 +160,7 @@ export function renderSnippet(tex: string, ctx: RenderContext, depth = 0): Rende
       complete = false
       return raw(s)
     }
-    const r = renderSnippet(s, ctx, depth + 1)
+    const r = render(s, ctx, depth + 1)
     complete &&= r.complete
     return r.html
   }
@@ -232,12 +265,31 @@ export function renderSnippet(tex: string, ctx: RenderContext, depth = 0): Rende
       const base = name.replace(/\*$/, '')
       i = from + 1 + name.length
       const own = (table: object) => Object.hasOwn(table, base)
-      if (own(SYMBOLS) || base === 'today') {
-        out += escapeHtml(base === 'today' ? today() : SYMBOLS[base])
+      if (Object.hasOwn(ctx.commands, base) && budget > 0) {
+        budget--
+        const command = ctx.commands[base]
+        const optional = command.optional !== undefined && /^\s*\[/.test(tex.slice(i, i + 20)) ? /^\s*\[([^\]]*)\]/.exec(tex.slice(i, i + 400)) : null
+        i += optional?.[0].length ?? 0
+        const a = args(i, command.args - (command.optional === undefined ? 0 : 1))
+        const given = command.optional === undefined ? a.list : [optional?.[1] ?? command.optional, ...a.list]
+        if (given.length === command.args) out += inner(expand(command, given).trim())
+        else (out += raw(tex.slice(from, a.end))), (complete = false)
+        i = command.args ? a.end : i + /^(?:\{\}|\s+)?/.exec(tex.slice(i, i + 40))![0].length
+      } else if (base === 'textcolor' || base === 'color') {
+        const model = /^\s*\[([^\]]*)\]/.exec(tex.slice(i, i + 40))
+        const a = args(i, base === 'color' ? 1 : 2)
+        const color = readColor(a.list[0] ?? '', model?.[1].trim(), ctx.colors)
+        // A colour that cannot be told does not hide the text.
+        const tag = `<span class="cm-v-color"${color ? ` style="--tex-color:${color}"` : ''}>`
+        if (base === 'color') start(tag)
+        else out += tag + inner(a.list[1] ?? '') + '</span>'
+        i = a.end + (base === 'color' ? /^\s*/.exec(tex.slice(a.end, a.end + 40))![0].length : 0)
+      } else if (own(SYMBOLS) || base === 'today') {
+        out += escapeHtml(base === 'today' ? today(ctx.locale) : SYMBOLS[base])
         // \LaTeX{} ends the command; otherwise it takes the space after it.
         i += /^(?:\{\}|\s+)?/.exec(tex.slice(i, i + 40))![0].length
       } else if (own(DECLARATIONS) || own(SIZES)) {
-        const style = own(SIZES) ? `font-size:${Math.min(SIZES[base], 1.85)}em` : DECLARATIONS[base] && DECLARATION_STYLE[DECLARATIONS[base]]
+        const style = own(SIZES) ? `font-size:${clampSize(SIZES[base])}em` : DECLARATIONS[base] && DECLARATION_STYLE[DECLARATIONS[base]]
         if (style) start(`<span style="${style}">`)
         i += /^\s*/.exec(tex.slice(i, i + 40))![0].length
       } else if (own(INLINE_TAGS)) {
@@ -289,8 +341,9 @@ export function renderSnippet(tex: string, ctx: RenderContext, depth = 0): Rende
         i = a.end
       } else if (base === 'item') {
         const label = /^\s*\[([^\]]*)\]/.exec(tex.slice(i, i + 200))
-        if (/\S/.test(tex.slice(0, from).replace(/\\begin\s*\{\w+\}(?:\[[^\]]*\])?\s*$/, ''))) out += '<br>'
-        out += `${label ? inner(label[1]) : '•'} `
+        if (/\S/.test(out.replace(/<[^>]*>/g, ''))) out += '<br>'
+        const bullet = label ? inner(label[1]) : '•'
+        if (bullet) out += `${bullet} `
         i += (label?.[0].length ?? 0) + /^\s*/.exec(tex.slice(i + (label?.[0].length ?? 0), i + 240))![0].length
       } else if (base === 'begin') {
         const env = /^\{([^}]*)\}/.exec(tex.slice(i, i + 40))?.[1]

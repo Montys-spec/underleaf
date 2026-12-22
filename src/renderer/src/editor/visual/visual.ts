@@ -3,12 +3,13 @@ import { EditorSelection, EditorState, type Extension, Prec, type Range, RangeSe
 import { type Command, Decoration, type DecorationSet, EditorView, type KeyBinding, keymap, type WidgetType } from '@codemirror/view'
 import { type Align, cssLength, parseVisual, roman, type VisualDoc, type VNode } from '@shared/visualParse'
 import { bodyStart, cleanDeletion, type DeleteUnit, foldEnd, planDelete, planEnter, quietStart, selectionInPreamble } from './edits'
-import { macrosKeyFor, type RenderContext, renderInline, renderSnippet } from './render'
+import { escapeHtml, expand, macrosKeyFor, type RenderContext, renderInline, renderSnippet } from './render'
 import {
   BreakWidget,
   BulletWidget,
   ChipWidget,
   CommentWidget,
+  ContentsWidget,
   DrawingWidget,
   EnvWidget,
   type FloatContent,
@@ -17,6 +18,8 @@ import {
   ImageWidget,
   type ImageSource,
   IncludeWidget,
+  LetterWidget,
+  MacroWidget,
   MathWidget,
   PageBreakWidget,
   PreambleWidget,
@@ -51,7 +54,7 @@ interface VisualState {
 const hidden = Decoration.replace({})
 /** Environments that align their lines. */
 const ALIGNED_ENVS: Record<string, Align | undefined> = { center: 'center', flushright: 'right', flushleft: 'left' }
-const ENV_PLAIN = new Set(['document', 'center', 'flushleft', 'flushright', 'minipage', 'multicols', 'small', 'footnotesize', 'adjustbox', 'landscape', 'subfigure', 'spacing', 'column', 'columns'])
+const ENV_PLAIN = new Set(['document', 'center', 'flushleft', 'flushright', 'minipage', 'multicols', 'small', 'footnotesize', 'adjustbox', 'landscape', 'subfigure', 'spacing', 'column', 'columns', 'letter'])
 const ENV_HEADINGS = new Set(['abstract'])
 
 function isDecorativeComment(commentText: string): boolean {
@@ -71,6 +74,22 @@ function bulletFor(node: Extract<VNode, { kind: 'item' }>, ctx: RenderContext): 
   return { html: ['•', '–', '∗', '·'][level], custom: false }
 }
 
+/** Labels the letter class prints before enclosures and copies. */
+const LETTER_LABELS: Record<string, [english: string, german: string]> = { encl: ['encl: ', 'Anlage(n): '], cc: ['cc: ', 'Verteiler: '] }
+
+/**
+ * What stands for a command the document defines: what it prints, when all of that can be
+ * drawn, or else its name with its arguments. Null leaves the source in view.
+ */
+function macroHtml(node: Extract<VNode, { kind: 'macro' }>, ctx: RenderContext): string | null {
+  const { marker } = node
+  const source = expand(ctx.commands[node.name], node.args).trim()
+  const { html, complete } = renderSnippet(marker === undefined ? source : source.replace(/\\item(?![A-Za-z])(?!\s*\[)/, () => `\\item[${marker}]`), ctx)
+  if (complete && (html.replace(/<(?!table|span class="cm-v-rule")[^>]*>|&[a-z]+;|\s/g, '') !== '')) return html
+  const args = node.args.map((a) => renderInline(a.trim(), ctx)).filter((a) => a !== '')
+  return args.length ? `<span class="cm-v-tag">${escapeHtml(node.name)}</span>${args.join('<span class="cm-v-sep">·</span>')}` : null
+}
+
 /** True when [from, to) covers whole lines (ignoring surrounding whitespace), so it can be a block. */
 function wholeLines(doc: Text, from: number, to: number): boolean {
   const a = doc.lineAt(from)
@@ -79,7 +98,7 @@ function wholeLines(doc: Text, from: number, to: number): boolean {
 }
 
 /** Nodes drawn as blocks when they fill their lines, which hides the indentation around them too. */
-const BLOCKS = new Set<VNode['kind']>(['rule', 'include', 'table', 'float', 'maketitle', 'drawing'])
+const BLOCKS = new Set<VNode['kind']>(['rule', 'include', 'table', 'float', 'maketitle', 'drawing', 'contents'])
 
 /** Where the cursor must be for a node to show its source: anywhere its widget would cover. */
 function touchRange(doc: Text, node: VNode): { from: number; to: number } {
@@ -91,6 +110,8 @@ function touchRange(doc: Text, node: VNode): { from: number; to: number } {
  * Computes a compact signature of which visual nodes (or their lines, for line-scoped nodes)
  * are currently touched by the selection. If unchanged across cursor moves, `build()` can be skipped.
  */
+const indentOf = (text: string) => /^[ \t]*/.exec(text)![0].length
+
 function touchedSignature(state: EditorState, parse: VisualDoc, preambleOpen: boolean): string {
   const doc = state.doc
   const sel = state.selection.ranges
@@ -115,13 +136,17 @@ function touchedSignature(state: EditorState, parse: VisualDoc, preambleOpen: bo
       if (selLineRanges.some((lr) => lr.from <= n.to && lr.to >= n.from)) {
         sig += `${i},`
       }
-    } else if (n.kind === 'layout') {
+    } else if (n.kind === 'layout' || n.kind === 'declare') {
       if (selLineRanges.some((lr) => lr.from <= n.to && lr.to >= n.from)) sig += `${i}L,`
       if (sel.some((r) => r.from <= n.to && r.to >= n.from)) sig += `${i}N,`
     } else {
       const { from, to } = touchRange(doc, n)
       if (sel.some((r) => r.from <= to && r.to >= from)) sig += `${i},`
     }
+  }
+  for (const r of sel) {
+    const line = doc.lineAt(r.head)
+    if (r.head < line.from + indentOf(line.text)) sig += `I${line.from}`
   }
   return sig
 }
@@ -161,6 +186,19 @@ function build(
     }
   }
 
+  // Blocks of code in view keep the code editor's font and colours.
+  const sourceLines = new Set<number>()
+  const sourceBlock = (from: number, to: number) => {
+    for (let l = doc.lineAt(from).number, last = doc.lineAt(to).number; l <= last; l++) {
+      if (sourceLines.has(l)) continue
+      sourceLines.add(l)
+      ranges.push(Decoration.line({ class: 'cm-v-source-line' }).range(doc.line(l).from))
+    }
+  }
+  const markup = (from: number, to: number) => {
+    if (to > from) ranges.push(Decoration.mark({ class: 'cm-v-src' }).range(from, to))
+  }
+
   // The preamble collapses into one line until opened (or until the cursor goes into it).
   let skipUntil = 0
   if (parse.preamble) {
@@ -176,6 +214,8 @@ function build(
     }
   }
 
+  const bodyFrom = skipUntil || (parse.preamble?.to ?? 0)
+
   // Track pure decorative comment lines (`% ========`) so adjacent header comments render cleanly.
   const decorativeCommentLines = new Set<number>()
   for (const node of parse.nodes) {
@@ -189,7 +229,7 @@ function build(
   // Lines holding only spacing commands (\vspace{10pt}, \par, \centering) shrink to a small gap.
   const quiet = new Map<number, VNode[]>()
   for (const node of parse.nodes) {
-    if (node.from < skipUntil || (node.kind !== 'layout' && node.kind !== 'comment')) continue
+    if (node.from < skipUntil || (node.kind !== 'layout' && node.kind !== 'declare' && node.kind !== 'comment')) continue
     const ln = doc.lineAt(node.from).number
     const arr = quiet.get(ln)
     if (arr) arr.push(node)
@@ -198,7 +238,7 @@ function build(
   const gapLines = new Set<number>()
   for (const [ln, onLine] of quiet) {
     const line = doc.line(ln)
-    if (onLine.some((n) => n.kind !== 'layout' || n.effect === 'pagebreak')) continue
+    if (onLine.some((n) => n.kind === 'comment' || (n.kind === 'layout' && n.effect === 'pagebreak'))) continue
     let rest = line.text
     for (const n of [...onLine].sort((a, b) => b.from - a.from)) rest = rest.slice(0, n.from - line.from) + rest.slice(Math.min(n.to, line.to) - line.from)
     if (rest.trim() !== '' || touched(line.from, line.to)) continue
@@ -215,15 +255,33 @@ function build(
   }
   const nodes = parse.nodes
 
+  // Lines of a list item after its first one line up with its text.
+  const items: { depth: number }[] = []
+  let itemLine = 0
+  const continueItem = (before: number) => {
+    const depth = items[items.length - 1]?.depth
+    if (depth) for (let l = itemLine + 1; l < before; l++) ranges.push(Decoration.line({ class: 'cm-v-li', attributes: { style: `--v-depth: ${depth}` } }).range(doc.line(l).from))
+    itemLine = before
+  }
+
   for (let idx = 0; idx < nodes.length; idx++) {
     const node = nodes[idx]
     if (node.from < skipUntil) continue
     const reach = touchRange(doc, node)
     const isTouched = touched(reach.from, reach.to)
+    if (isTouched) {
+      if ('contentFrom' in node) {
+        markup(node.from, node.contentFrom)
+        markup(node.contentTo, node.to)
+      } else if (node.kind === 'table' || node.kind === 'drawing' || (node.kind === 'math' && node.display)) {
+        if (wholeLines(doc, node.from, node.to)) sourceBlock(node.from, node.to)
+      } else if (node.kind !== 'float' && node.kind !== 'math' && node.kind !== 'comment') markup(node.from, node.to)
+    }
 
     switch (node.kind) {
       case 'section': {
-        lineClass(node.from, `cm-v-h cm-v-h${node.level}`)
+        lineClass(node.from, `cm-v-h cm-v-h${node.level}${node.rule || (node.level === 2 && parse.sectionRule) ? ' cm-v-h-rule' : ''}`)
+        if (node.color && node.contentTo > node.contentFrom) ranges.push(Decoration.mark({ class: 'cm-v-color', attributes: { style: `--tex-color: ${node.color}` } }).range(node.contentFrom, node.contentTo))
         if (!isTouched) {
           replace(node.from, node.contentFrom)
           replace(node.contentTo, node.to)
@@ -237,6 +295,41 @@ function build(
           replace(node.from, node.contentFrom)
           replace(node.contentTo, node.to)
         }
+        break
+      }
+      case 'color': {
+        if (node.contentTo > node.contentFrom) ranges.push(Decoration.mark({ class: 'cm-v-color', attributes: { style: `--tex-color: ${node.color}` } }).range(node.contentFrom, node.contentTo))
+        if (!isTouched && text(node.contentFrom, node.contentTo).trim() !== '') {
+          replace(node.from, node.contentFrom)
+          replace(node.contentTo, node.to)
+        }
+        break
+      }
+      case 'declare': {
+        const style = [node.scale !== undefined && `font-size: ${node.scale.toFixed(2)}em`, node.color && `--tex-color: ${node.color}`].filter(Boolean).join('; ')
+        const cls = node.style ? `cm-v-${node.style}` : node.color ? 'cm-v-color' : ''
+        if (node.scopeTo > node.to) ranges.push(Decoration.mark({ class: cls, attributes: style ? { style } : undefined }).range(node.to, node.scopeTo))
+        if (!isTouched || gapLines.has(doc.lineAt(node.from).number)) replace(node.from, node.to)
+        break
+      }
+      case 'macro': {
+        const html = isTouched ? null : macroHtml(node, ctx)
+        if (html !== null) replace(node.from, node.to, Decoration.replace({ widget: new MacroWidget(html, /cm-v-fill|<br>|<table|cm-v-rule/.test(html), node.from) }))
+        else if (!isTouched) markup(node.from, node.to)
+        break
+      }
+      case 'contents':
+        if (!isTouched) block(node.from, node.to, new ContentsWidget(node.name, node.detail, node.from))
+        break
+      case 'letter': {
+        const label = LETTER_LABELS[node.part]?.[ctx.locale.startsWith('de') ? 1 : 0]
+        if (node.part !== 'to') lineClass(node.from, `cm-v-letter cm-v-letter-${node.part}`)
+        if (!isTouched) {
+          replace(node.from, node.contentFrom, label ? Decoration.replace({ widget: new TextWidget(label) }) : hidden)
+          replace(node.contentTo, node.to)
+        }
+        const signature = node.part === 'closing' ? parse.letter?.signature || parse.letter?.name : undefined
+        if (signature) ranges.push(Decoration.widget({ widget: new LetterWidget(renderInline(signature, ctx), 'signature'), block: true, side: 1 }).range(doc.lineAt(node.to).to))
         break
       }
       case 'verb': {
@@ -366,6 +459,8 @@ function build(
       }
       case 'item': {
         const bullet = bulletFor(node, ctx)
+        continueItem(doc.lineAt(node.from).number)
+        items[items.length - 1] = { depth: node.depth }
         lineClass(node.from, 'cm-v-li', `--v-depth: ${node.depth}`)
         if (!isTouched) replace(node.from, node.to, Decoration.replace({ widget: new BulletWidget(bullet.html, bullet.custom, node.list === 'description') }))
         break
@@ -375,6 +470,15 @@ function build(
         const line = doc.lineAt(node.from)
         const onLine = touched(line.from, line.to)
         const isTitlepage = node.name === 'titlepage'
+        if (node.list) {
+          continueItem(line.number)
+          if (node.kind === 'begin') items.push({ depth: 0 })
+          else items.pop()
+        }
+        if (node.kind === 'begin' && node.name === 'letter' && parse.letter) {
+          const head = [parse.letter.address, parse.date ?? '\\today'].filter((part) => part?.trim()).map((part) => `<div>${renderInline(part!, ctx)}</div>`)
+          if (head.length) ranges.push(Decoration.widget({ widget: new LetterWidget(head.join(''), 'head'), block: true, side: -1 }).range(line.from))
+        }
         if (node.kind === 'begin') {
           allEnvStack.push({ name: node.name, line: line.number, align: ALIGNED_ENVS[node.name] ? { from: line.number + 1, to: ALIGNED_ENVS[node.name]! } : undefined })
           if (!node.list && !ENV_PLAIN.has(node.name) && !isTitlepage) {
@@ -400,7 +504,7 @@ function build(
           }
         }
         if (onLine) {
-          ranges.push(Decoration.mark({ class: 'cm-v-env-source' }).range(node.from, node.to))
+          if (!isTouched) markup(node.from, node.to)
           break
         }
         const alone = wholeLines(doc, node.from, node.to)
@@ -421,16 +525,10 @@ function build(
         break
       }
       case 'styled': {
-        const cls = node.styles.map((st) => `cm-v-${st}`).join(' ')
-        // Gently cap extreme font-size declarations (\Huge, \LARGE) so cover pages stay balanced.
-        const clampedSize = node.size ? Math.min(node.size, 1.85) : undefined
-        if (node.contentTo > node.contentFrom && (cls || clampedSize)) {
-          ranges.push(
-            Decoration.mark({
-              class: cls,
-              attributes: clampedSize ? { style: `font-size: ${clampedSize.toFixed(2)}em` } : undefined
-            }).range(node.contentFrom, node.contentTo)
-          )
+        const cls = [...node.styles.map((st) => `cm-v-${st}`), ...(node.color ? ['cm-v-color'] : [])].join(' ')
+        const style = [node.scale !== undefined && `font-size: ${node.scale.toFixed(2)}em`, node.color && `--tex-color: ${node.color}`].filter(Boolean).join('; ')
+        if (node.contentTo > node.contentFrom && (cls || style)) {
+          ranges.push(Decoration.mark({ class: cls, attributes: style ? { style } : undefined }).range(node.contentFrom, node.contentTo))
         }
         if (node.align && text(doc.lineAt(node.from).from, node.from).trim() === '') align(doc.lineAt(node.from).number, doc.lineAt(node.to).number, node.align)
         if (!isTouched) {
@@ -498,6 +596,15 @@ function build(
     }
   }
 
+  for (const v of parse.verbatim) if (v.from >= bodyFrom) sourceBlock(v.from, v.to)
+  for (const u of parse.unknown) if (u.from >= bodyFrom) markup(u.from, u.to)
+  // LaTeX ignores indentation, so the page does too, unless the cursor is in it.
+  for (const s of parse.indents) {
+    if (s.from < bodyFrom || sel.some((r) => r.head >= s.from && r.head < s.to)) continue
+    if (sourceLines.size && sourceLines.has(doc.lineAt(s.from).number)) continue
+    replace(s.from, s.to)
+  }
+
   for (const [ln, value] of aligned) ranges.push(Decoration.line({ class: `cm-v-${value}` }).range(doc.line(ln).from))
 
   return { decorations: Decoration.set(ranges, true), fills: Decoration.set(fills, true), atomic: RangeSet.of(atomic, true) }
@@ -507,10 +614,24 @@ let imageSource: ImageSource = { load: async () => null }
 let projectMacrosGetter: () => Record<string, string> = () => ({})
 let openIncludeHandler: ((target: string) => void) | undefined
 
+const contextKeys = new Map<string, string>()
+let contextCount = 0
+
+/** A short name for a set of definitions: it is part of every cache key and widget comparison. */
+function contextKey(definitions: string): string {
+  let key = contextKeys.get(definitions)
+  if (key === undefined) {
+    if (contextKeys.size > 200) contextKeys.clear()
+    contextKeys.set(definitions, (key = String(++contextCount)))
+  }
+  return key
+}
+
 function contextFor(parse: VisualDoc): RenderContext {
   const proj = projectMacrosGetter()
   const macros = Object.keys(proj).length ? { ...proj, ...parse.macros } : parse.macros
-  return { macros, key: macrosKeyFor(macros) }
+  const { commands, colors, locale } = parse
+  return { macros, commands, colors, locale, key: contextKey(macrosKeyFor(macros) + JSON.stringify([commands, colors, locale])) }
 }
 
 const visualField = StateField.define<VisualState>({

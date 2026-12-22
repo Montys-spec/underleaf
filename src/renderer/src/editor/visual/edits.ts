@@ -33,13 +33,13 @@ export function wrapperOf(node: VNode, text: (from: number, to: number) => strin
   return null
 }
 
-const BLOCK_ATOMS = new Set<VNode['kind']>(['table', 'float', 'include', 'maketitle', 'rule', 'drawing'])
+const BLOCK_ATOMS = new Set<VNode['kind']>(['table', 'float', 'include', 'maketitle', 'rule', 'drawing', 'contents'])
 
 /** Rendered as one object: the first Backspace next to it selects it, the second deletes it. */
 function isAtom(node: VNode, source: string): boolean {
   if (BLOCK_ATOMS.has(node.kind) || (node.kind === 'math' && node.display)) return true
-  if (node.kind === 'ref' || node.kind === 'cite' || node.kind === 'label' || node.kind === 'graphic') return true
-  return node.kind === 'layout' && /[}\]]$/.test(source) && source.length > 2
+  if (node.kind === 'ref' || node.kind === 'cite' || node.kind === 'label' || node.kind === 'graphic' || node.kind === 'macro') return true
+  return (node.kind === 'layout' || node.kind === 'declare') && /[}\]]$/.test(source) && source.length > 2
 }
 
 /** Shown as one character and typed as a short escape (\&, \"u, \\), so it is deleted as one. */
@@ -75,7 +75,7 @@ export function quietStart(state: EditorState, parse: VisualDoc): number {
     for (let k = i; k < nodes.length && nodes[k].from <= line.to; k++) {
       const n = nodes[k]
       // Environment markers and comments show their source from anywhere on the line.
-      const reach = n.kind === 'begin' || n.kind === 'end' || n.kind === 'comment' || n.kind === 'layout' ? line.to : rest + INDENT.exec(line.text.slice(rest - line.from))![0].length
+      const reach = n.kind === 'begin' || n.kind === 'end' || n.kind === 'comment' || n.kind === 'layout' || n.kind === 'declare' ? line.to : rest + INDENT.exec(line.text.slice(rest - line.from))![0].length
       if (n.to >= rest && n.from <= reach) busy = true
     }
     if (!busy) return rest
@@ -142,7 +142,8 @@ export function cleanDeletion(state: EditorState, parse: VisualDoc, from: number
   let spans: Span[] = [{ from, to }]
   const gone: Span[] = []
   let pairs: Map<VNode, VNode> | null = null
-  const cutBy = (n: Span) => (n.from < anchor.from && anchor.from < n.to) || (n.from < anchor.to && anchor.to < n.to)
+  // The cursor or the whole selection is in the command itself: its source is being edited on purpose.
+  const editing = (n: Span) => n.from < anchor.from && anchor.to < n.to
   for (const node of parse.nodes) {
     if (node.from >= to) break
     if (node.to <= from) continue
@@ -150,8 +151,7 @@ export function cleanDeletion(state: EditorState, parse: VisualDoc, from: number
     if (w) {
       const open = { from: w.from, to: w.contentFrom }
       const close = { from: w.contentTo, to: w.to }
-      // The cursor is in the command itself: its source is being edited on purpose.
-      if (cutBy(open) || cutBy(close)) continue
+      if (editing(open) || editing(close)) continue
       const inside = anchor.from >= w.contentFrom && anchor.to <= w.contentTo
       if (!inside && from <= w.contentFrom && to >= w.contentTo) gone.push({ from: w.from, to: w.to })
       else spans = subtract(subtract(spans, open), close)
@@ -161,11 +161,18 @@ export function cleanDeletion(state: EditorState, parse: VisualDoc, from: number
         const other = pairs.get(node)
         const orphaned = other ? other.from < from || other.to > to : node.name === 'document' && parse.preamble !== null && from >= parse.preamble.to
         if (orphaned) spans = subtract(spans, node)
-      }
-    } else if (!cutBy(node) && (node.from < from || node.to > to) && node.kind !== 'float' && node.kind !== 'comment') {
+      } else if (!editing(node)) spans = subtract(spans, node)
+    } else if (!editing(node) && (node.from < from || node.to > to) && node.kind !== 'float' && node.kind !== 'comment') {
       gone.push({ from: node.from, to: node.to })
     }
   }
+  if (parse.preamble && from < parse.preamble.to && to > parse.preamble.to) {
+    const begin = { from: text(0, parse.preamble.to).lastIndexOf('\\begin'), to: parse.preamble.to }
+    if (from > begin.from) spans = subtract(spans, begin)
+  }
+  // Without its line break, a comment would swallow the text that follows the deletion.
+  const comment = parse.nodes.find((n) => n.kind === 'comment' && n.from < from && n.to >= from && n.to < to)
+  if (comment && text(to, state.doc.lineAt(to).to).trim() !== '') spans = subtract(spans, { from: comment.to, to: comment.to + 1 })
   return merge([...spans, ...gone])
 }
 
@@ -506,7 +513,7 @@ export function planEnter(state: EditorState, parse: VisualDoc, listsOnly = fals
 
   if (!listsOnly) {
     for (const { node, w } of around) {
-      if (node.kind === 'styled') continue
+      if (node.kind === 'styled' || node.kind === 'letter') continue
       if (node.kind === 'section') {
         let after = w.to
         for (const n of parse.nodes) if (n.kind === 'label' && n.from === after) after = n.to

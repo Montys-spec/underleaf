@@ -43,7 +43,9 @@ test('bold keeps other commands whole', () => {
   check((s) => formatSpec(s, 'textbf'), [
     ['aa ¦bb \\emph{cc¦ dd}', 'aa \\textbf{¦bb} \\emph{\\textbf{cc¦} dd}'],
     ['aa ¦bb \\textbf{cc¦ dd}', 'aa \\textbf{¦bb cc dd¦}'],
-    ['aa ¦bb \\textcolor{red}{cc¦ dd}', 'aa \\textbf{¦bb \\textcolor{red}{cc dd}¦}'],
+    ['aa ¦bb \\fbox{cc¦ dd}', 'aa \\textbf{¦bb \\fbox{cc dd}¦}'],
+    ['aa ¦bb \\textcolor{red}{cc¦ dd}', 'aa \\textbf{¦bb} \\textcolor{red}{\\textbf{cc¦} dd}'],
+    ['¦a \\small b¦', '\\textbf{¦a} \\small \\textbf{b¦}'],
     ['¦a \\emph{b} c¦', '\\textbf{¦a \\emph{b} c¦}'],
     ['¦a \\textbf{b} c¦', '\\textbf{¦a b c¦}'],
     ['a ¦b $x¦+y$ c', 'a \\textbf{¦b $x+y$¦} c'],
