@@ -1,4 +1,4 @@
-import { type ChangeSpec, EditorSelection, type EditorState, findClusterBreak, type TransactionSpec } from '@codemirror/state'
+import { type ChangeSpec, EditorSelection, type EditorState, findClusterBreak, type Text, type TransactionSpec } from '@codemirror/state'
 import type { VisualDoc, VNode } from '@shared/visualParse'
 
 /**
@@ -6,6 +6,8 @@ import type { VisualDoc, VNode } from '@shared/visualParse'
  * markup around it is stepped over, never cut in half, and rendered blocks are selected
  * before they can be deleted. Everything here is a pure function of the editor state.
  */
+
+const INDENT = /^[ \t]*/
 
 export type DeleteUnit = 'char' | 'word' | 'line'
 
@@ -31,7 +33,7 @@ export function wrapperOf(node: VNode, text: (from: number, to: number) => strin
   return null
 }
 
-const BLOCK_ATOMS = new Set<VNode['kind']>(['table', 'float', 'include', 'maketitle', 'rule'])
+const BLOCK_ATOMS = new Set<VNode['kind']>(['table', 'float', 'include', 'maketitle', 'rule', 'drawing'])
 
 /** Rendered as one object: the first Backspace next to it selects it, the second deletes it. */
 function isAtom(node: VNode, source: string): boolean {
@@ -46,10 +48,17 @@ function isGlyph(node: VNode, source: string): boolean {
   return node.kind === 'layout' && /^\\[^A-Za-z]/.test(source)
 }
 
+/** Where the folded preamble ends: with its line, unless text follows \begin{document} on it. */
+export function foldEnd(doc: Text, preambleTo: number): number {
+  const line = doc.lineAt(preambleTo)
+  return /^\s*(?:%|$)/.test(doc.sliceString(preambleTo, line.to)) ? line.to : preambleTo
+}
+
 /** The first position of the body: the line after \begin{document}, or 0 without a preamble. */
 export function bodyStart(state: EditorState, parse: VisualDoc): number {
   if (!parse.preamble) return 0
-  return Math.min(state.doc.lineAt(parse.preamble.to).to + 1, state.doc.length)
+  const end = foldEnd(state.doc, parse.preamble.to)
+  return end === state.doc.lineAt(end).to ? Math.min(end + 1, state.doc.length) : end
 }
 
 /** A body position whose line shows no source when the cursor rests there, for when a document opens. */
@@ -60,14 +69,16 @@ export function quietStart(state: EditorState, parse: VisualDoc): number {
   let i = 0
   for (let pos = start; pos <= state.doc.length; ) {
     const line = state.doc.lineAt(pos)
+    const rest = Math.max(pos, line.from)
     while (i < nodes.length && nodes[i].to < line.from) i++
     let busy = false
     for (let k = i; k < nodes.length && nodes[k].from <= line.to; k++) {
       const n = nodes[k]
-      if (n.kind === 'begin' || n.kind === 'end' || n.kind === 'comment' || n.kind === 'layout' ? n.to >= line.from : n.from <= line.from && n.to >= line.from) busy = true
-      else if (n.from <= line.from + /^\s*/.exec(line.text)![0].length && n.to >= line.from) busy = true
+      // Environment markers and comments show their source from anywhere on the line.
+      const reach = n.kind === 'begin' || n.kind === 'end' || n.kind === 'comment' || n.kind === 'layout' ? line.to : rest + INDENT.exec(line.text.slice(rest - line.from))![0].length
+      if (n.to >= rest && n.from <= reach) busy = true
     }
-    if (!busy) return line.from
+    if (!busy) return rest
     pos = line.to + 1
   }
   return start
@@ -76,7 +87,10 @@ export function quietStart(state: EditorState, parse: VisualDoc): number {
 /** True when the cursor or selection has unfolded the preamble. */
 export function selectionInPreamble(state: EditorState, parse: VisualDoc): boolean {
   // A cursor resting at the very start does not unfold it.
-  return parse.preamble !== null && state.selection.ranges.some((r) => r.to > 0 && r.from <= parse.preamble!.to)
+  if (!parse.preamble) return false
+  const { to } = parse.preamble
+  const closed = foldEnd(state.doc, to) === state.doc.lineAt(to).to
+  return state.selection.ranges.some((r) => r.to > 0 && (closed ? r.from <= to : r.from < to))
 }
 
 function merge(spans: Span[]): Span[] {
@@ -445,8 +459,6 @@ export function liftItem(state: EditorState, parse: VisualDoc, item: VNode, curs
     userEvent: 'delete.backward'
   }
 }
-
-const INDENT = /^[ \t]*/
 
 /** The innermost list around a position, with its item there. */
 export function itemAt(parse: VisualDoc, pos: number): { item: Extract<VNode, { kind: 'item' }>; begin: VNode; end: VNode } | null {

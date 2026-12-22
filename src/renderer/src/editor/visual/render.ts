@@ -1,7 +1,7 @@
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import { matchBracedLatexAccent, matchLatexAccent, matchLatexSpecialLetter } from '@shared/latexAccents'
-import { groupEnd } from '@shared/visualParse'
+import { cssLength, DECLARATIONS, ESCAPES, type FormatStyle, groupEnd, parseVisual, SIZES, SYMBOLS, today } from '@shared/visualParse'
 
 const mathCache = new Map<string, string>()
 
@@ -44,55 +44,125 @@ export function renderMath(tex: string, display: boolean, macros: Record<string,
   return html
 }
 
+/** What rendering a snippet needs to know about its document. */
+export interface RenderContext {
+  /** Math macros, for KaTeX. */
+  macros: Record<string, string>
+  /** Changes whenever anything in the context does. */
+  key: string
+}
+
 const INLINE_TAGS: Record<string, [string, string]> = {
   textbf: ['<b>', '</b>'],
   textit: ['<i>', '</i>'],
   textsl: ['<i>', '</i>'],
   emph: ['<em>', '</em>'],
   underline: ['<u>', '</u>'],
+  uline: ['<u>', '</u>'],
+  sout: ['<s>', '</s>'],
   texttt: ['<code>', '</code>'],
   textsc: ['<span style="font-variant:small-caps">', '</span>'],
-  textsf: ['<span style="font-family:var(--visual-sans)">', '</span>']
+  textsf: ['<span style="font-family:var(--visual-sans)">', '</span>'],
+  textsuperscript: ['<sup>', '</sup>'],
+  textsubscript: ['<sub>', '</sub>'],
+  MakeUppercase: ['<span style="text-transform:uppercase">', '</span>'],
+  uppercase: ['<span style="text-transform:uppercase">', '</span>'],
+  footnote: ['<span class="cm-v-footnote"> (', ')</span>'],
+  thanks: ['<span class="cm-v-footnote"> (', ')</span>'],
+  enquote: ['“', '”']
 }
 
-const INLINE_SYMBOLS: Record<string, string> = {
-  LaTeX: 'LaTeX',
-  TeX: 'TeX',
-  ldots: '…',
-  dots: '…',
-  textbackslash: '\\',
-  today: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }),
-  newline: '<br>',
-  par: '<br>',
-  and: ' · ',
-  quad: '&emsp;',
-  qquad: '&emsp;&emsp;',
-  hfill: ' ',
-  centering: '',
-  small: '',
-  large: '',
-  Large: '',
-  LARGE: '',
-  huge: '',
-  Huge: '',
-  normalsize: '',
-  footnotesize: '',
-  scriptsize: '',
-  tiny: '',
-  bfseries: '',
-  itshape: '',
-  noindent: ''
+/** Commands that print one of their arguments: which one, counted from 1. */
+const TEXT_ARGUMENT: Record<string, number> = {
+  textcolor: 2, colorbox: 2, fcolorbox: 3, parbox: 2, raisebox: 2, multirow: 3, resizebox: 3, scalebox: 2, rotatebox: 2,
+  makebox: 1, framebox: 1, fbox: 1, mbox: 1, hbox: 1, textrm: 1, textnormal: 1, textmd: 1, textup: 1, shortstack: 1,
+  caption: 1, hyperref: 1, adjustbox: 2, makecell: 1
+}
+
+/** Commands that print nothing, with their number of arguments. */
+const SILENT: Record<string, number> = {
+  label: 1, index: 1, vspace: 1, phantom: 1, hphantom: 1, vphantom: 1, cellcolor: 1, rowcolor: 1, columncolor: 1, color: 1, setlength: 2, addtolength: 2,
+  strut: 0, noindent: 0, centering: 0, raggedright: 0, raggedleft: 0, hline: 0, arraybackslash: 0, relax: 0, null: 0, leavevmode: 0,
+  smallskip: 0, medskip: 0, bigskip: 0, selectfont: 0, protect: 0, vfill: 0, maketitle: 0, nolinebreak: 0, nopagebreak: 0
+}
+
+const DECLARATION_STYLE: Record<FormatStyle, string> = {
+  bold: 'font-weight:700',
+  italic: 'font-style:italic',
+  emph: 'font-style:italic',
+  underline: 'text-decoration:underline',
+  mono: 'font-family:var(--mono)',
+  smallcaps: 'font-variant:small-caps',
+  sans: 'font-family:var(--visual-sans)',
+  strike: 'text-decoration:line-through'
+}
+
+const REFERENCE = /^(?:ref|eqref|cref|Cref|autoref|pageref|nameref|vref)$/
+const CITATION = /^(?:no|full|foot|text|paren|auto)?cite[a-z]*$/i
+
+export interface Rendered {
+  html: string
+  /** False when part of the snippet could only be shown as source. */
+  complete: boolean
+}
+
+/** Turns a short piece of LaTeX (a caption, a table cell, a title) into HTML. */
+export function renderInline(tex: string, ctx: RenderContext): string {
+  return renderSnippet(tex, ctx).html
 }
 
 /**
- * Turns a short piece of LaTeX (a caption, a table cell, a title) into HTML:
- * formatting commands become tags, math is rendered, other commands keep their text.
+ * Renders a snippet and says whether all of it was understood. Formatting becomes tags and
+ * math is rendered; a command this does not know stays readable as source, never dropped.
  */
-export function renderInline(tex: string, macros: Record<string, string>, macrosKey?: string): string {
-  const mk = macrosKey ?? macrosKeyFor(macros)
+export function renderSnippet(tex: string, ctx: RenderContext, depth = 0): Rendered {
   let out = ''
+  let complete = true
   let i = 0
   const n = tex.length
+  // Declarations (\bfseries, \hfill) apply to the rest of the group, so their tags close at its end.
+  const open: { tag: string; fill: boolean }[] = []
+  const inner = (s: string): string => {
+    if (depth > 12) {
+      complete = false
+      return raw(s)
+    }
+    const r = renderSnippet(s, ctx, depth + 1)
+    complete &&= r.complete
+    return r.html
+  }
+  const raw = (s: string) => `<span class="cm-v-raw">${escapeHtml(s)}</span>`
+  const start = (tag: string, fill = false) => {
+    open.push({ tag, fill })
+    out += tag
+  }
+  /** Ends the right-aligned part of a line, keeping the styles opened after it. */
+  const endFill = () => {
+    const at = open.findIndex((t) => t.fill)
+    if (at === -1) return
+    const kept = open.splice(at).slice(1)
+    out += '</span>'.repeat(kept.length + 1)
+    for (const t of kept) start(t.tag)
+  }
+  const lineBreak = () => {
+    endFill()
+    out += '<br>'
+  }
+  /** Reads optional arguments and then up to `count` groups after a command. */
+  const args = (from: number, count: number): { list: string[]; end: number } => {
+    const list: string[] = []
+    let j = from
+    for (;;) {
+      const at = j + /^\s*/.exec(tex.slice(j, j + 40))![0].length
+      const option = tex[at] === '[' && list.length < Math.max(1, count)
+      if (!option && (tex[at] !== '{' || list.length >= count)) return { list, end: j }
+      const e = option ? groupEnd(tex, at, '[', ']') : groupEnd(tex, at)
+      if (e === -1) return { list, end: j }
+      if (!option) list.push(tex.slice(at + 1, e - 1))
+      j = e
+    }
+  }
+
   while (i < n) {
     const c = tex[i]
     if (c === '%') {
@@ -102,11 +172,12 @@ export function renderInline(tex: string, macros: Record<string, string>, macros
     }
     if (c === '$') {
       const display = tex[i + 1] === '$'
-      const open = display ? 2 : 1
-      const close = tex.indexOf(display ? '$$' : '$', i + open)
+      const width = display ? 2 : 1
+      let close = tex.indexOf(display ? '$$' : '$', i + width)
+      while (close !== -1 && tex[close - 1] === '\\') close = tex.indexOf(display ? '$$' : '$', close + 1)
       if (close !== -1) {
-        out += renderMath(tex.slice(i + open, close), display, macros, mk)
-        i = close + open
+        out += renderMath(tex.slice(i + width, close), display, ctx.macros, ctx.key)
+        i = close + width
         continue
       }
     }
@@ -117,80 +188,124 @@ export function renderInline(tex: string, macros: Record<string, string>, macros
         i = braced.end
         continue
       }
+      const e = groupEnd(tex, i)
+      if (e !== -1) {
+        out += inner(tex.slice(i + 1, e - 1))
+        i = e
+        continue
+      }
+      i++
+      continue
+    }
+    if (c === '}') {
       i++
       continue
     }
     if (c === '\\') {
-      const acc = matchLatexAccent(tex, i)
+      const acc = matchLatexAccent(tex, i) ?? matchLatexSpecialLetter(tex, i)
       if (acc) {
         out += escapeHtml(acc.text)
         i = acc.end
         continue
       }
-      const sp = matchLatexSpecialLetter(tex, i)
-      if (sp) {
-        out += escapeHtml(sp.text)
-        i = sp.end
-        continue
-      }
       const next = tex[i + 1]
       if (next === '\\') {
-        out += '<br>'
-        i += 2
+        i += 2 + (/^\*?(?:\s*\[[^\]]*\])?\s*/.exec(tex.slice(i + 2, i + 60))?.[0].length ?? 0)
+        if (i < n) lineBreak()
         continue
       }
-      if (next === '(') {
-        const close = tex.indexOf('\\)', i + 2)
+      if (next === '(' || next === '[') {
+        const close = tex.indexOf(next === '(' ? '\\)' : '\\]', i + 2)
         if (close !== -1) {
-          out += renderMath(tex.slice(i + 2, close), false, macros, mk)
+          out += renderMath(tex.slice(i + 2, close), next === '[', ctx.macros, ctx.key)
           i = close + 2
           continue
         }
       }
-      const name = /^[A-Za-z@]+\*?/.exec(tex.slice(i + 1))?.[0]
+      const name = /^[A-Za-z@]+\*?/.exec(tex.slice(i + 1, i + 60))?.[0]
       if (!name) {
-        if (next !== undefined) out += next === ',' || next === ' ' ? ' ' : escapeHtml(next)
+        if (next !== undefined) out += escapeHtml(ESCAPES[next] ?? next)
         i += 2
         continue
       }
-      let j = i + 1 + name.length
-      // Skip optional arguments; they are never shown.
-      while (tex[j] === '[') {
-        const e = groupEnd(tex, j, '[', ']')
-        if (e === -1) break
-        j = e
-      }
-      const argEnd = tex[j] === '{' ? groupEnd(tex, j) : -1
-      const arg = argEnd !== -1 ? tex.slice(j + 1, argEnd - 1) : null
+      const from = i
       const base = name.replace(/\*$/, '')
-      if (arg !== null && INLINE_TAGS[base]) {
-        out += INLINE_TAGS[base][0] + renderInline(arg, macros, mk) + INLINE_TAGS[base][1]
-        i = argEnd
-      } else if (arg !== null && /^(label|index|hspace|vspace|includegraphics|phantom)$/.test(base)) {
-        i = argEnd
-      } else if (arg !== null && /^(ref|eqref|cref|Cref|autoref|pageref)$/.test(base)) {
-        out += `<span class="cm-v-chip cm-v-ref">${escapeHtml(arg)}</span>`
-        i = argEnd
-      } else if (arg !== null && /cite/i.test(base)) {
-        out += `<span class="cm-v-chip cm-v-cite">${escapeHtml(arg)}</span>`
-        i = argEnd
-      } else if (arg !== null && base === 'href') {
-        const textEnd = tex[argEnd] === '{' ? groupEnd(tex, argEnd) : -1
-        out += `<span class="cm-v-link">${renderInline(textEnd !== -1 ? tex.slice(argEnd + 1, textEnd - 1) : arg, macros, mk)}</span>`
-        i = textEnd !== -1 ? textEnd : argEnd
-      } else if (arg !== null) {
-        // Unknown command with an argument: show its argument (e.g. \textcolor{red}{x} shows "red" then "x").
-        out += renderInline(arg, macros, mk)
-        i = argEnd
+      i = from + 1 + name.length
+      const own = (table: object) => Object.hasOwn(table, base)
+      if (own(SYMBOLS) || base === 'today') {
+        out += escapeHtml(base === 'today' ? today() : SYMBOLS[base])
+        // \LaTeX{} ends the command; otherwise it takes the space after it.
+        i += /^(?:\{\}|\s+)?/.exec(tex.slice(i, i + 40))![0].length
+      } else if (own(DECLARATIONS) || own(SIZES)) {
+        const style = own(SIZES) ? `font-size:${Math.min(SIZES[base], 1.85)}em` : DECLARATIONS[base] && DECLARATION_STYLE[DECLARATIONS[base]]
+        if (style) start(`<span style="${style}">`)
+        i += /^\s*/.exec(tex.slice(i, i + 40))![0].length
+      } else if (own(INLINE_TAGS)) {
+        const a = args(i, 1)
+        out += INLINE_TAGS[base][0] + inner(a.list[0] ?? '') + INLINE_TAGS[base][1]
+        i = a.end
+      } else if (own(TEXT_ARGUMENT)) {
+        const a = args(i, TEXT_ARGUMENT[base])
+        if (a.list.length === TEXT_ARGUMENT[base]) out += inner(a.list[a.list.length - 1])
+        else (out += raw(tex.slice(from, a.end))), (complete = false)
+        i = a.end
+      } else if (base === 'hspace' || base === 'quad') {
+        const a = args(i, 1)
+        if (/\\(?:fill|stretch)/.test(a.list[0] ?? '')) endFill(), start('<span class="cm-v-fill">', true)
+        else out += '&emsp;'
+        i = a.end
+      } else if (own(SILENT)) {
+        i = SILENT[base] ? args(i, SILENT[base]).end : i + /^(?:\{\}|\s+)?/.exec(tex.slice(i, i + 40))![0].length
+      } else if (base === 'par' || base === 'newline' || base === 'linebreak') {
+        i += /^\s*/.exec(tex.slice(i, i + 40))![0].length
+        if (tex.slice(i).trim() !== '') lineBreak()
+      } else if (base === 'hfill' || base === 'dotfill' || base === 'hrulefill') {
+        endFill()
+        start('<span class="cm-v-fill">', true)
+        i += /^\s*/.exec(tex.slice(i, i + 40))![0].length
+      } else if (base === 'and') {
+        out += ' · '
+      } else if (REFERENCE.test(base) || CITATION.test(base)) {
+        const a = args(i, 1)
+        out += `<span class="cm-v-chip cm-v-${REFERENCE.test(base) ? 'ref' : 'cite'}">${escapeHtml(a.list[0] ?? '')}</span>`
+        i = a.end
+      } else if (base === 'href') {
+        const a = args(i, 2)
+        out += `<span class="cm-v-link">${inner(a.list[1] ?? a.list[0] ?? '')}</span>`
+        i = a.end
+      } else if (base === 'url' || base === 'nolinkurl') {
+        const a = args(i, 1)
+        out += `<span class="cm-v-link">${escapeHtml(a.list[0] ?? '')}</span>`
+        i = a.end
+      } else if (base === 'includegraphics') {
+        const a = args(i, 1)
+        out += `<span class="cm-v-chip cm-v-label">${escapeHtml(a.list[0] ?? '')}</span>`
+        i = a.end
+      } else if (base === 'rule' || base === 'hrule') {
+        const a = args(i, base === 'rule' ? 2 : 0)
+        const width = base === 'hrule' ? '100%' : cssLength(a.list[0] ?? '')
+        // Rules without width or height are struts, which only make room.
+        if (width && cssLength(a.list[1] ?? '1pt') !== 0) out += `<span class="cm-v-rule" style="width:${width}"></span>`
+        i = a.end
+      } else if (base === 'item') {
+        const label = /^\s*\[([^\]]*)\]/.exec(tex.slice(i, i + 200))
+        if (/\S/.test(tex.slice(0, from).replace(/\\begin\s*\{\w+\}(?:\[[^\]]*\])?\s*$/, ''))) out += '<br>'
+        out += `${label ? inner(label[1]) : '•'} `
+        i += (label?.[0].length ?? 0) + /^\s*/.exec(tex.slice(i + (label?.[0].length ?? 0), i + 240))![0].length
+      } else if (base === 'begin') {
+        const env = /^\{([^}]*)\}/.exec(tex.slice(i, i + 40))?.[1]
+        const e = env ? endOf(tex, env, i) : null
+        const body = env && e ? renderEnvironment(env, tex.slice(i + env.length + 2, e.from), ctx, inner) : null
+        if (body === null) (out += raw(tex.slice(from, e?.to ?? n))), (complete = false)
+        else out += body
+        i = e?.to ?? n
       } else {
-        out += INLINE_SYMBOLS[base] ?? ''
-        i = j
-        if (tex.startsWith('{}', i)) i += 2
+        // Not known here: show the command as it is written.
+        const a = args(i, 9)
+        out += raw(tex.slice(from, a.end))
+        complete = false
+        i = a.end
       }
-      continue
-    }
-    if (c === '{' || c === '}') {
-      i++
       continue
     }
     if (c === '~') {
@@ -213,8 +328,39 @@ export function renderInline(tex: string, macros: Record<string, string>, macros
       i += 2
       continue
     }
+    if (c === '\n' && /^\n[ \t]*\n/.test(tex.slice(i, i + 60))) {
+      i += /^\s*/.exec(tex.slice(i))![0].length
+      if (i < n && out) lineBreak()
+      continue
+    }
     out += escapeHtml(c)
     i++
   }
-  return out
+  return { html: out + '</span>'.repeat(open.length), complete }
+}
+
+/** The \end of an environment that starts before `from`, counting nested ones. */
+function endOf(tex: string, env: string, from: number): { from: number; to: number } | null {
+  const re = new RegExp(`\\\\(begin|end)\\s*\\{${env.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\}`, 'g')
+  re.lastIndex = from
+  let depth = 1
+  for (let m = re.exec(tex); m; m = re.exec(tex)) {
+    depth += m[1] === 'begin' ? 1 : -1
+    if (depth === 0) return { from: m.index, to: m.index + m[0].length }
+  }
+  return null
+}
+
+/** Small environments inside a cell or caption: lists, alignment and nested tables. */
+function renderEnvironment(env: string, body: string, ctx: RenderContext, inner: (s: string) => string): string | null {
+  if (/^tabular[*x]?$/.test(env)) {
+    const doc = parseVisual(`\\begin{${env}}${body}\\end{${env}}`)
+    const table = doc.nodes[0]
+    if (table?.kind !== 'table') return null
+    const cell = (tex: string, align?: string) => `<td style="text-align:${align ?? 'left'}">${inner(tex)}</td>`
+    return `<table class="cm-v-table nested">${table.rows.map((r) => `<tr>${r.cells.map((x, k) => cell(x.tex, x.align ?? table.colAligns?.[k])).join('')}</tr>`).join('')}</table>`
+  }
+  if (/^(?:itemize|enumerate|description|center|flushleft|flushright|small|footnotesize)$/.test(env)) return inner(body.replace(/^\s*\[[^\]]*\]/, '').trim())
+  if (env === 'minipage') return inner(body.replace(/^(?:\s*\[[^\]]*\])*\s*\{[^}]*\}/, '').trim())
+  return null
 }

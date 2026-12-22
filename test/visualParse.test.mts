@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseColumnSpec, parseVisual, type VNode } from '../src/shared/visualParse.ts'
+import { cssLength, parseColumnSpec, parseVisual, type VNode } from '../src/shared/visualParse.ts'
 
 const kinds = (nodes: VNode[]) => nodes.map((n) => n.kind)
 const slice = (text: string, n: { from: number; to: number }) => text.slice(n.from, n.to)
@@ -148,7 +148,7 @@ test('tabular column alignments, borderless vs ruled detection, \\rule, \\input 
     ].join('\n')
   )
 
-  const centering = doc.nodes.find((n) => n.kind === 'layout' && n.effect === 'center')
+  const centering = doc.nodes.find((n) => n.kind === 'layout' && n.effect === 'align-center')
   assert.ok(centering)
   const rule = doc.nodes.find((n) => n.kind === 'rule') as Extract<VNode, { kind: 'rule' }>
   assert.equal(rule.width, '0.8\\linewidth')
@@ -163,4 +163,66 @@ test('tabular column alignments, borderless vs ruled detection, \\rule, \\input 
       ['include', 'chapters/methods']
     ]
   )
+})
+
+type NodeOf<K, N = VNode> = N extends { kind: infer Kinds } ? (K extends Kinds ? N : never) : never
+const only = <K extends VNode['kind']>(text: string, kind: K) => parseVisual(text).nodes.filter((n) => n.kind === kind) as NodeOf<K>[]
+
+test('options and lengths of environments are part of their marker', () => {
+  const begin = (source: string) => {
+    const [b] = only(`${source}\nText`, 'begin')
+    return [source.slice(b.to), b.title]
+  }
+  assert.deepEqual(begin('\\begin{itemize}[leftmargin=*, itemsep=2pt]'), ['', undefined])
+  assert.deepEqual(begin('\\begin{minipage}[t]{0.48\\textwidth}'), ['', undefined])
+  assert.deepEqual(begin('\\begin{minipage}[t][5cm][c]{0.48\\textwidth}'), ['', undefined])
+  assert.deepEqual(begin('\\begin{multicols}{2}'), ['', undefined])
+  assert.deepEqual(begin('\\begin{wrapfigure}[8]{r}{4cm}'), ['', undefined])
+  assert.deepEqual(begin('\\begin{theorem}[Pythagoras]'), ['', 'Pythagoras'])
+  assert.deepEqual(begin('\\begin{frame}[fragile]{A title}'), ['', 'A title'])
+  assert.deepEqual(begin('\\begin{unknown}{x}'), ['{x}', undefined])
+})
+
+test('lists take their bullets from their options', () => {
+  const markers = (options: string, kind = 'enumerate') => only(`\\begin{${kind}}[${options}]\n\\item a\n\\item b\n\\end{${kind}}`, 'item').map((i) => i.marker)
+  assert.deepEqual(markers('label=(\\alph*)'), ['(a)', '(b)'])
+  assert.deepEqual(markers('noitemsep, label={\\Roman*.}, leftmargin=*'), ['I.', 'II.'])
+  assert.deepEqual(markers('(i)'), ['(i)', '(ii)'])
+  assert.deepEqual(markers('label=--', 'itemize'), ['--', '--'])
+  assert.deepEqual(markers('noitemsep'), [undefined, undefined])
+})
+
+test('tables read their width and position in any order, and nest', () => {
+  const [star] = only('\\begin{tabular*}{0.97\\textwidth}[t]{l@{\\extracolsep{\\fill}}r}\nA & B \\\\\n\\end{tabular*}', 'table')
+  assert.deepEqual([star.width, star.colAligns, star.rows.map((r) => r.cells.map((c) => c.tex))], ['0.97\\textwidth', ['left', 'right'], [['A', 'B']]])
+  const text = '\\begin{tabular}{ll}\nA & \\begin{tabular}{l}x\\\\y & z\\end{tabular} \\\\\nB & C \\\\\n\\end{tabular} after'
+  const [outer, ...rest] = only(text, 'table')
+  assert.equal(rest.length, 0)
+  assert.equal(text.slice(outer.to), ' after')
+  assert.deepEqual(outer.rows.map((r) => r.cells.map((c) => c.tex)), [['A', '\\begin{tabular}{l}x\\\\y & z\\end{tabular}'], ['B', 'C']])
+})
+
+test('code and web addresses are taken literally', () => {
+  const text = 'Use \\verb|$HOME| and \\verb+a--b+ then $x$ costs \\verb|50%| and \\lstinline[language=C]{int %d;} end'
+  const doc = parseVisual(text)
+  assert.deepEqual(kinds(doc.nodes), ['verb', 'verb', 'math', 'verb', 'verb'])
+  assert.deepEqual(only(text, 'verb').map((v) => text.slice(v.contentFrom, v.contentTo)), ['$HOME', 'a--b', '50%', 'int %d;'])
+  assert.deepEqual(only('\\url{https://a.b/x%20y} more \\href{https://c.d/50\\%#e}{label} -- x', 'link').map((l) => l.url), ['https://a.b/x%20y', 'https://c.d/50%#e'])
+  assert.deepEqual(kinds(parseVisual('\\begin{tikzpicture}\n\\draw (0,0) -- (1,1); $x$\n\\end{tikzpicture}').nodes), ['drawing'])
+})
+
+test('breaks, spaces and fills inside a line', () => {
+  const effects = (text: string) => only(text, 'layout').map((l) => l.effect)
+  assert.deepEqual(effects('Street 1 \\\\ 8000 Zurich \\\\\nNext'), ['break', undefined])
+  assert.deepEqual(effects('A \\hfill 2020 \\\\'), ['fill', undefined])
+  assert.deepEqual(effects('\\hfill 2020'), ['right'])
+  assert.deepEqual(effects('A \\hfill\nB'), [undefined])
+  assert.deepEqual(effects('A\\hspace{1cm}B'), ['space'])
+  assert.deepEqual(effects('A\\hspace*{\\fill}B'), ['fill'])
+  assert.deepEqual(effects('A\\hspace{-1cm}B'), [undefined])
+  assert.deepEqual(effects('One\\par Two'), ['break'])
+})
+
+test('lengths become CSS', () => {
+  assert.deepEqual(['0.5\\linewidth', '\\textwidth', '2em', '0pt', '-3pt', '\\foo', '1cm'].map(cssLength), ['50%', '100%', '2em', 0, 0, null, '2.83em'])
 })

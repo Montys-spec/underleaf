@@ -1860,7 +1860,7 @@ code {
 }
 .cm-v-cite {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: color-mix(in srgb, var(--accent) 78%, var(--text));
 }
 .cm-v-cite::before {
   content: '[';
@@ -1916,6 +1916,10 @@ code {
 .cm-v-bullet.custom {
   color: var(--text);
 }
+.cm-v-bullet.term {
+  padding-right: 0.6em;
+  font-weight: 700;
+}
 .cm-v-env-label {
   padding: 10px 0 2px;
   font-family: var(--visual-ui);
@@ -1947,7 +1951,7 @@ code {
   font-size: 0.95em;
 }
 .cm-v-env-source {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-family: var(--mono);
   font-size: 0.82em;
 }
@@ -1956,7 +1960,7 @@ code {
   align-items: center;
   gap: 10px;
   margin: 6px 0 18px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font: 600 10px/1 var(--visual-ui);
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -1981,13 +1985,38 @@ code {
 .cm-v-center {
   text-align: center;
 }
+.cm-v-left {
+  text-align: left;
+}
+.cm-v-space {
+  display: inline-block;
+}
+/* \hfill: the rest of the line sits at the right margin. */
+.cm-v-row {
+  display: flow-root;
+}
+.cm-v-fill {
+  float: right;
+  text-align: right;
+}
+.cm-v-raw {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 0.86em;
+}
 .cm-v-rule-wrap {
   padding: 8px 0;
   cursor: pointer;
 }
 .cm-v-rule {
-  border: 0;
-  border-top: 1px solid var(--border-strong);
+  display: inline-block;
+  max-width: 100%;
+  border-top: 1px solid var(--text-muted);
+}
+.cm-v-rule-wrap .cm-v-rule {
+  display: block;
+}
+.cm-v-center .cm-v-rule-wrap .cm-v-rule {
   margin: 0 auto;
 }
 .cm-v-include {
@@ -2039,7 +2068,7 @@ code {
   background: transparent;
   padding: 2px 6px;
   border-radius: 4px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font: 11px var(--mono);
   cursor: pointer;
 }
@@ -2067,7 +2096,7 @@ code {
   color: var(--text-muted);
 }
 .cm-v-dim {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-weight: 400;
   font-size: 0.6em;
 }
@@ -2145,6 +2174,15 @@ code {
   border-radius: 3px;
   background: #fff;
 }
+.cm-v-float-note {
+  margin: 6px 0;
+  font-size: 0.86em;
+}
+.cm-v-drawing {
+  margin: 12px 0;
+  text-align: center;
+  cursor: pointer;
+}
 .cm-v-image-missing {
   padding: 18px;
   border: 1px dashed var(--border-strong);
@@ -2166,6 +2204,15 @@ code {
   padding: 4px 14px;
   text-align: left;
   vertical-align: top;
+}
+.cm-v-table.nested {
+  display: inline-table;
+  margin: 0;
+  font-size: 1em;
+}
+.cm-v-table tr .cm-v-table.nested tr td {
+  padding: 0 8px 0 0;
+  border: 0;
 }
 .cm-v-table.borderless td {
   padding: 3px 12px;
@@ -2203,7 +2250,7 @@ code {
   text-align: right;
 }
 .cm-v-comment {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font: italic 0.78em var(--visual-ui);
 }
 .cm-v-comment.divider {
@@ -2213,7 +2260,7 @@ code {
   font: 600 10px/1.2 var(--visual-ui);
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 .cm-v-comment.rule {
   display: none;
@@ -2227,7 +2274,7 @@ code {
   padding-bottom: 2px;
 }
 .cm-v-comment-source {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-family: var(--mono);
   font-size: 0.84em;
 }
@@ -2236,7 +2283,7 @@ code {
   align-items: center;
   gap: 10px;
   width: 100%;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font: 500 10px/1 var(--visual-ui);
   letter-spacing: 0.08em;
   text-transform: uppercase;

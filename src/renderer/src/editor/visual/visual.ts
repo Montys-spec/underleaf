@@ -1,13 +1,15 @@
 import { deleteCharBackward, deleteCharForward, deleteGroupBackward, deleteGroupForward, deleteLineBoundaryBackward, deleteLineBoundaryForward, deleteToLineEnd } from '@codemirror/commands'
 import { EditorSelection, EditorState, type Extension, Prec, type Range, RangeSet, StateEffect, StateField, type Text, type Transaction, type TransactionSpec } from '@codemirror/state'
-import { type Command, Decoration, type DecorationSet, EditorView, type KeyBinding, keymap } from '@codemirror/view'
-import { parseVisual, type VisualDoc, type VNode } from '@shared/visualParse'
-import { bodyStart, cleanDeletion, type DeleteUnit, planDelete, planEnter, quietStart, selectionInPreamble } from './edits'
-import { macrosKeyFor, renderInline } from './render'
+import { type Command, Decoration, type DecorationSet, EditorView, type KeyBinding, keymap, type WidgetType } from '@codemirror/view'
+import { type Align, cssLength, parseVisual, roman, type VisualDoc, type VNode } from '@shared/visualParse'
+import { bodyStart, cleanDeletion, type DeleteUnit, foldEnd, planDelete, planEnter, quietStart, selectionInPreamble } from './edits'
+import { macrosKeyFor, type RenderContext, renderInline, renderSnippet } from './render'
 import {
+  BreakWidget,
   BulletWidget,
   ChipWidget,
   CommentWidget,
+  DrawingWidget,
   EnvWidget,
   type FloatContent,
   FloatWidget,
@@ -19,6 +21,7 @@ import {
   PageBreakWidget,
   PreambleWidget,
   RuleWidget,
+  SpaceWidget,
   TableWidget,
   TextWidget,
   TitlepageDividerWidget,
@@ -36,16 +39,19 @@ export const refreshVisualMacros = StateEffect.define<null>()
 
 interface VisualState {
   parse: VisualDoc
-  macros: Record<string, string>
-  macrosKey: string
+  ctx: RenderContext
   preambleOpen: boolean
   touchedSig: string
   decorations: DecorationSet
+  /** Right-aligned ends of lines (\hfill). They wrap all other marks, so they are a set of their own. */
+  fills: DecorationSet
   atomic: RangeSet<Decoration>
 }
 
 const hidden = Decoration.replace({})
-const ENV_PLAIN = new Set(['document', 'center', 'flushleft', 'flushright', 'minipage', 'multicols', 'small', 'footnotesize', 'adjustbox', 'landscape'])
+/** Environments that align their lines. */
+const ALIGNED_ENVS: Record<string, Align | undefined> = { center: 'center', flushright: 'right', flushleft: 'left' }
+const ENV_PLAIN = new Set(['document', 'center', 'flushleft', 'flushright', 'minipage', 'multicols', 'small', 'footnotesize', 'adjustbox', 'landscape', 'subfigure', 'spacing', 'column', 'columns'])
 const ENV_HEADINGS = new Set(['abstract'])
 
 function isDecorativeComment(commentText: string): boolean {
@@ -53,8 +59,9 @@ function isDecorativeComment(commentText: string): boolean {
   return body.length >= 3 && /^[-=*#~_\s]+$/.test(body)
 }
 
-function bulletFor(node: Extract<VNode, { kind: 'item' }>, macros: Record<string, string>, macrosKey: string): { html: string; custom: boolean } {
-  if (node.label !== undefined) return { html: renderInline(node.label, macros, macrosKey) || '•', custom: true }
+function bulletFor(node: Extract<VNode, { kind: 'item' }>, ctx: RenderContext): { html: string; custom: boolean } {
+  const label = node.label ?? node.marker
+  if (label !== undefined) return { html: renderInline(label, ctx), custom: node.label !== undefined }
   // LaTeX numbers nested enumerate levels 1., (a), i., A. and bullets itemize levels •, –, ∗, ·.
   const level = Math.min(node.level - 1, 3)
   if (node.list === 'enumerate') {
@@ -62,13 +69,6 @@ function bulletFor(node: Extract<VNode, { kind: 'item' }>, macros: Record<string
     return { html: [`${n}.`, `(${String.fromCharCode(96 + n)})`, `${roman(n)}.`, `${String.fromCharCode(64 + n)}.`][level], custom: false }
   }
   return { html: ['•', '–', '∗', '·'][level], custom: false }
-}
-
-function roman(n: number): string {
-  const table: [number, string][] = [[10, 'x'], [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']]
-  let out = ''
-  for (const [v, s] of table) while (n >= v) (out += s), (n -= v)
-  return out
 }
 
 /** True when [from, to) covers whole lines (ignoring surrounding whitespace), so it can be a block. */
@@ -79,7 +79,7 @@ function wholeLines(doc: Text, from: number, to: number): boolean {
 }
 
 /** Nodes drawn as blocks when they fill their lines, which hides the indentation around them too. */
-const BLOCKS = new Set<VNode['kind']>(['rule', 'include', 'table', 'float', 'maketitle'])
+const BLOCKS = new Set<VNode['kind']>(['rule', 'include', 'table', 'float', 'maketitle', 'drawing'])
 
 /** Where the cursor must be for a node to show its source: anywhere its widget would cover. */
 function touchRange(doc: Text, node: VNode): { from: number; to: number } {
@@ -100,7 +100,7 @@ function touchedSignature(state: EditorState, parse: VisualDoc, preambleOpen: bo
     const inPreamble = selectionInPreamble(state, parse)
     sig += inPreamble ? 'P1:' : 'P0:'
     if (!preambleOpen && !inPreamble) {
-      skipUntil = doc.lineAt(parse.preamble.to).to
+      skipUntil = foldEnd(doc, parse.preamble.to)
     }
   }
   const selLineRanges = sel.map((r) => ({
@@ -129,16 +129,16 @@ function touchedSignature(state: EditorState, parse: VisualDoc, preambleOpen: bo
 function build(
   state: EditorState,
   parse: VisualDoc,
-  macros: Record<string, string>,
-  macrosKey: string,
+  ctx: RenderContext,
   preambleOpen: boolean,
   images: ImageSource,
   onOpenInclude?: (target: string) => void
-): Pick<VisualState, 'decorations' | 'atomic'> {
+): Pick<VisualState, 'decorations' | 'fills' | 'atomic'> {
   const doc = state.doc
   const text = (from: number, to: number) => doc.sliceString(from, to)
   const ranges: Range<Decoration>[] = []
   const atomic: Range<Decoration>[] = []
+  const fills: Range<Decoration>[] = []
   const sel = state.selection.ranges
   const touched = (from: number, to: number) => sel.some((r) => r.from <= to && r.to >= from)
 
@@ -167,8 +167,9 @@ function build(
     const { from, to } = parse.preamble
     const lastLine = doc.lineAt(to)
     if (!preambleOpen && !selectionInPreamble(state, parse)) {
-      replace(from, lastLine.to, Decoration.replace({ widget: new PreambleWidget(lastLine.number, false, toggleFold), block: true }))
-      skipUntil = lastLine.to
+      const end = foldEnd(doc, to)
+      replace(from, end, Decoration.replace({ widget: new PreambleWidget(lastLine.number, false, toggleFold), block: end === lastLine.to }))
+      skipUntil = end
     } else {
       ranges.push(Decoration.widget({ widget: new PreambleWidget(lastLine.number, true, toggleFold), block: true, side: -1 }).range(0))
       for (let l = 1; l <= lastLine.number; l++) ranges.push(Decoration.line({ class: 'cm-v-preamble-line' }).range(doc.line(l).from))
@@ -207,8 +208,11 @@ function build(
 
   // Track open environments for body styling, titlepage framing, and centering (\begin{center} / \centering).
   const envStack: { name: string; line: number; centered: boolean }[] = []
-  const allEnvStack: { name: string; line: number; centeredFrom?: number }[] = []
-  const centeredLines = new Set<number>()
+  const allEnvStack: { name: string; line: number; align?: { from: number; to: Align } }[] = []
+  const aligned = new Map<number, Align>()
+  const align = (from: number, to: number, value: Align) => {
+    for (let l = Math.max(1, from); l <= Math.min(doc.lines, to); l++) aligned.set(l, value)
+  }
   const nodes = parse.nodes
 
   for (let idx = 0; idx < nodes.length; idx++) {
@@ -228,6 +232,15 @@ function build(
       }
       case 'format': {
         if (node.contentTo > node.contentFrom) ranges.push(Decoration.mark({ class: `cm-v-${node.style}` }).range(node.contentFrom, node.contentTo))
+        // An empty \textbf{} stays in view as source; hidden, nobody would ever find it.
+        if (!isTouched && text(node.contentFrom, node.contentTo).trim() !== '') {
+          replace(node.from, node.contentFrom)
+          replace(node.contentTo, node.to)
+        }
+        break
+      }
+      case 'verb': {
+        if (node.contentTo > node.contentFrom) ranges.push(Decoration.mark({ class: 'cm-v-mono' }).range(node.contentFrom, node.contentTo))
         if (!isTouched) {
           replace(node.from, node.contentFrom)
           replace(node.contentTo, node.to)
@@ -268,14 +281,20 @@ function build(
         if (!isTouched) replace(node.from, node.to, Decoration.replace({ widget: new TextWidget(node.text) }))
         break
       case 'rule':
-        if (!isTouched) block(node.from, node.to, new RuleWidget(node.width, node.from))
+        // Rules without width or height are struts: they only make room.
+        if (isTouched) break
+        if ((node.width && cssLength(node.width) === 0) || (node.height && cssLength(node.height) === 0)) replace(node.from, node.to)
+        else block(node.from, node.to, new RuleWidget(node.width, wholeLines(doc, node.from, node.to), node.from))
+        break
+      case 'drawing':
+        if (!isTouched) block(node.from, node.to, new DrawingWidget(node.name, node.from))
         break
       case 'include':
         if (!isTouched) block(node.from, node.to, new IncludeWidget(node.command, node.target, onOpenInclude, node.from))
         break
       case 'math': {
         if (!isTouched) {
-          const widget = new MathWidget(node.tex, node.display, macros, macrosKey, node.from)
+          const widget = new MathWidget(node.tex, node.display, ctx, node.from)
           if (node.display) block(node.from, node.to, widget)
           else replace(node.from, node.to, Decoration.replace({ widget }))
           skipUntil = Math.max(skipUntil, node.to)
@@ -284,7 +303,7 @@ function build(
           if (node.display) {
             // While editing display math, show the rendered result underneath.
             const end = doc.lineAt(node.to).to
-            ranges.push(Decoration.widget({ widget: new MathWidget(node.tex, true, macros, macrosKey, node.from, true), block: true, side: 1 }).range(end))
+            ranges.push(Decoration.widget({ widget: new MathWidget(node.tex, true, ctx, node.from, true), block: true, side: 1 }).range(end))
           }
         }
         break
@@ -294,7 +313,7 @@ function build(
         break
       case 'table':
         if (!isTouched) {
-          block(node.from, node.to, new TableWidget(node.rows, node.colAligns, Boolean(node.hasRules), macros, macrosKey, node.from))
+          block(node.from, node.to, new TableWidget({ rows: node.rows, colAligns: node.colAligns, hasRules: node.hasRules, width: node.width }, ctx, node.from))
           skipUntil = Math.max(skipUntil, node.to)
         }
         break
@@ -305,29 +324,50 @@ function build(
         let label: Extract<VNode, { kind: 'label' }> | undefined
         const graphics: { path: string; options: string }[] = []
         const tables: FloatContent['tables'] = []
+        const drawings: string[] = []
+        // What is left of the source once everything drawn below is taken out.
+        let above = ''
+        let below = ''
+        let at = node.bodyFrom
+        let whole = !parse.verbatim.some((v) => v.from >= node.bodyFrom && v.to <= node.bodyTo)
         for (let j = idx + 1; j < nodes.length && nodes[j].from <= node.bodyTo; j++) {
           const inner = nodes[j]
           if (inner.from < node.bodyFrom || inner.to > node.bodyTo) continue
+          if (inner.from < at) continue
+          const media = inner.kind === 'graphic' || inner.kind === 'table' || inner.kind === 'drawing'
           if (inner.kind === 'caption' && !caption) caption = inner
           else if (inner.kind === 'label' && !label) label = inner
           else if (inner.kind === 'graphic') graphics.push({ path: inner.path, options: inner.options })
-          else if (inner.kind === 'table') tables.push({ rows: inner.rows, colAligns: inner.colAligns, hasRules: inner.hasRules })
+          else if (inner.kind === 'table') tables.push({ rows: inner.rows, colAligns: inner.colAligns, hasRules: inner.hasRules, width: inner.width })
+          else if (inner.kind === 'drawing') drawings.push(inner.name)
+          else if (inner.kind === 'caption' || inner.kind === 'label') whole = false
+          else if (inner.kind !== 'layout' && inner.kind !== 'comment' && inner.kind !== 'begin' && inner.kind !== 'end') continue
+          below += text(at, inner.from)
+          at = inner.to
+          if (media) (above += below), (below = '')
         }
+        const notes = [above, below + text(at, node.bodyTo)].map((tex) => renderSnippet(tex.replace(/\s+/g, ' ').trim(), ctx))
+        const seen = notes.map((r) => (r.html.replace(/<[^>]*>|&nbsp;|\s/g, '') === '' ? '' : r.html))
+        // Never fold away text this cannot draw: the environment then shows its parts in place.
+        if (!whole || notes.some((r) => !r.complete)) break
         const content: FloatContent = {
           kind: node.name.startsWith('table') ? 'table' : 'figure',
           graphics,
           tables,
+          drawings,
+          above: seen[0],
+          below: seen[1],
           caption: caption ? text(caption.contentFrom, caption.contentTo) : null,
           label: label?.name ?? null
         }
-        block(node.from, node.to, new FloatWidget(content, macros, macrosKey, images, node.from))
+        block(node.from, node.to, new FloatWidget(content, ctx, images, node.from))
         skipUntil = Math.max(skipUntil, node.to)
         break
       }
       case 'item': {
-        const bullet = bulletFor(node, macros, macrosKey)
+        const bullet = bulletFor(node, ctx)
         lineClass(node.from, 'cm-v-li', `--v-depth: ${node.depth}`)
-        if (!isTouched) replace(node.from, node.to, Decoration.replace({ widget: new BulletWidget(bullet.html, bullet.custom) }))
+        if (!isTouched) replace(node.from, node.to, Decoration.replace({ widget: new BulletWidget(bullet.html, bullet.custom, node.list === 'description') }))
         break
       }
       case 'begin':
@@ -336,7 +376,7 @@ function build(
         const onLine = touched(line.from, line.to)
         const isTitlepage = node.name === 'titlepage'
         if (node.kind === 'begin') {
-          allEnvStack.push({ name: node.name, line: line.number, centeredFrom: node.name === 'center' ? line.number + 1 : undefined })
+          allEnvStack.push({ name: node.name, line: line.number, align: ALIGNED_ENVS[node.name] ? { from: line.number + 1, to: ALIGNED_ENVS[node.name]! } : undefined })
           if (!node.list && !ENV_PLAIN.has(node.name) && !isTitlepage) {
             envStack.push({ name: node.name, line: line.number, centered: false })
           }
@@ -344,9 +384,7 @@ function build(
         if (node.kind === 'end') {
           if (allEnvStack.length && allEnvStack[allEnvStack.length - 1].name === node.name) {
             const openAll = allEnvStack.pop()!
-            if (openAll.centeredFrom !== undefined) {
-              for (let l = openAll.centeredFrom; l < line.number; l++) centeredLines.add(l)
-            }
+            if (openAll.align) align(openAll.align.from, line.number - 1, openAll.align.to)
             if (isTitlepage) {
               for (let l = openAll.line + 1; l < line.number; l++) {
                 ranges.push(Decoration.line({ class: 'cm-v-titlepage-line' }).range(doc.line(l).from))
@@ -371,7 +409,7 @@ function build(
           if (alone) replace(line.from, line.to, Decoration.replace({ widget, block: true }))
           else replace(node.from, node.to, Decoration.replace({ widget }))
         } else if (node.kind === 'begin' && !node.list && !ENV_PLAIN.has(node.name)) {
-          const widget = new EnvWidget(node.name, node.title, macros, macrosKey, node.from)
+          const widget = new EnvWidget(node.name, node.title, ctx, node.from)
           if (alone) replace(line.from, line.to, Decoration.replace({ widget, block: true }))
           else replace(node.from, node.to, Decoration.replace({ widget }))
         } else if (alone) {
@@ -394,6 +432,7 @@ function build(
             }).range(node.contentFrom, node.contentTo)
           )
         }
+        if (node.align && text(doc.lineAt(node.from).from, node.from).trim() === '') align(doc.lineAt(node.from).number, doc.lineAt(node.to).number, node.align)
         if (!isTouched) {
           replace(node.from, node.contentFrom)
           replace(node.contentTo, node.to)
@@ -420,78 +459,88 @@ function build(
       case 'layout': {
         const line = doc.lineAt(node.from)
         if (node.effect === 'right') lineClass(node.from, 'cm-v-right')
-        if (node.effect === 'center') {
-          if (allEnvStack.length > 0) {
-            const top = allEnvStack[allEnvStack.length - 1]
-            if (top.centeredFrom === undefined) top.centeredFrom = line.number
-          } else {
-            centeredLines.add(line.number)
+        if (node.effect?.startsWith('align-')) {
+          const value = node.effect.slice(6) as Align
+          const top = allEnvStack[allEnvStack.length - 1]
+          if (!top) align(line.number, line.number, value)
+          else if (!top.align) top.align = { from: line.number, to: value }
+        }
+        if (gapLines.has(line.number)) {
+          replace(node.from, node.to)
+          break
+        }
+        let widget: WidgetType | undefined
+        if (node.effect === 'pagebreak') widget = new PageBreakWidget(node.from)
+        else if (node.effect === 'break') widget = new BreakWidget()
+        else if (node.effect === 'space') widget = new SpaceWidget(node.width!)
+        else if (node.effect === 'fill') {
+          // The last \hfill before a line break pushes what follows to the right margin.
+          const after: Extract<VNode, { kind: 'layout' }>[] = []
+          for (let j = idx + 1; j < nodes.length && nodes[j].from <= line.to; j++) {
+            const n = nodes[j]
+            if (n.kind === 'layout') after.push(n)
+          }
+          const stop = after.find((n) => n.effect === 'break' || n.effect === undefined)
+          const end = stop?.from ?? line.to
+          const from = node.to + /^\s*/.exec(text(node.to, end))![0].length
+          if (after.some((n) => n.effect === 'fill' && n.from < end)) widget = new SpaceWidget('2em')
+          else if (end > from) {
+            fills.push(Decoration.mark({ class: 'cm-v-fill' }).range(from, end))
+            lineClass(node.from, 'cm-v-row')
           }
         }
-        if (gapLines.has(line.number)) replace(node.from, node.to)
-        else if (!isTouched) replace(node.from, node.to, node.effect === 'pagebreak' ? Decoration.replace({ widget: new PageBreakWidget(node.from) }) : hidden)
+        if (!isTouched) replace(node.from, node.to, widget ? Decoration.replace({ widget }) : hidden)
         break
       }
       case 'maketitle':
-        if (!isTouched) block(node.from, node.to, new TitleWidget(parse.title, parse.author, parse.date, macros, macrosKey, node.from))
+        if (!isTouched) block(node.from, node.to, new TitleWidget(parse.title, parse.author, parse.date, ctx, node.from))
         break
     }
   }
 
-  for (const ln of centeredLines) {
-    if (ln >= 1 && ln <= doc.lines) {
-      ranges.push(Decoration.line({ class: 'cm-v-center' }).range(doc.line(ln).from))
-    }
-  }
+  for (const [ln, value] of aligned) ranges.push(Decoration.line({ class: `cm-v-${value}` }).range(doc.line(ln).from))
 
-  return { decorations: Decoration.set(ranges, true), atomic: RangeSet.of(atomic, true) }
+  return { decorations: Decoration.set(ranges, true), fills: Decoration.set(fills, true), atomic: RangeSet.of(atomic, true) }
 }
 
 let imageSource: ImageSource = { load: async () => null }
 let projectMacrosGetter: () => Record<string, string> = () => ({})
 let openIncludeHandler: ((target: string) => void) | undefined
 
-function mergeMacros(parse: VisualDoc): { macros: Record<string, string>; macrosKey: string } {
+function contextFor(parse: VisualDoc): RenderContext {
   const proj = projectMacrosGetter()
   const macros = Object.keys(proj).length ? { ...proj, ...parse.macros } : parse.macros
-  return { macros, macrosKey: macrosKeyFor(macros) }
+  return { macros, key: macrosKeyFor(macros) }
 }
 
 const visualField = StateField.define<VisualState>({
   create(state) {
     const parse = parseVisual(state.doc.toString())
-    const { macros, macrosKey } = mergeMacros(parse)
+    const ctx = contextFor(parse)
     const touchedSig = touchedSignature(state, parse, false)
-    return { parse, macros, macrosKey, preambleOpen: false, touchedSig, ...build(state, parse, macros, macrosKey, false, imageSource, openIncludeHandler) }
+    return { parse, ctx, preambleOpen: false, touchedSig, ...build(state, parse, ctx, false, imageSource, openIncludeHandler) }
   },
   update(value, tr) {
-    let { parse, macros, macrosKey, preambleOpen } = value
+    let { parse, ctx, preambleOpen } = value
     const toggled = tr.effects.find((e) => e.is(togglePreamble))
     const macrosRefreshed = tr.effects.some((e) => e.is(refreshVisualMacros))
     if (toggled) preambleOpen = toggled.value
     if (tr.docChanged) {
       parse = parseVisual(tr.state.doc.toString())
-      const merged = mergeMacros(parse)
-      macros = merged.macros
-      macrosKey = merged.macrosKey
-    } else if (macrosRefreshed) {
-      const merged = mergeMacros(parse)
-      macros = merged.macros
-      macrosKey = merged.macrosKey
-    }
+      ctx = contextFor(parse)
+    } else if (macrosRefreshed) ctx = contextFor(parse)
     if (!tr.docChanged && !tr.selection && !toggled && !macrosRefreshed) return value
     const nextSig = touchedSignature(tr.state, parse, preambleOpen)
     if (!tr.docChanged && !toggled && !macrosRefreshed && nextSig === value.touchedSig) return value
     return {
       parse,
-      macros,
-      macrosKey,
+      ctx,
       preambleOpen,
       touchedSig: nextSig,
-      ...build(tr.state, parse, macros, macrosKey, preambleOpen, imageSource, openIncludeHandler)
+      ...build(tr.state, parse, ctx, preambleOpen, imageSource, openIncludeHandler)
     }
   },
-  provide: (f) => [EditorView.decorations.from(f, (v) => v.decorations), EditorView.atomicRanges.of((view) => view.state.field(f).atomic)]
+  provide: (f) => [EditorView.outerDecorations.from(f, (v) => v.fills), EditorView.decorations.from(f, (v) => v.decorations), EditorView.atomicRanges.of((view) => view.state.field(f).atomic)]
 })
 
 /** Whether the preamble currently shows as a single line. */

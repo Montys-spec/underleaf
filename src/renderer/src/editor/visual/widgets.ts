@@ -1,6 +1,6 @@
 import { EditorView, WidgetType } from '@codemirror/view'
-import type { TableRow } from '@shared/visualParse'
-import { escapeHtml, renderInline, renderMath } from './render'
+import { cssLength, type TableRow } from '@shared/visualParse'
+import { escapeHtml, type RenderContext, renderInline, renderMath } from './render'
 
 /** Where to place the cursor when a rendered widget is clicked. */
 function placeCursorOnClick(dom: HTMLElement, view: EditorView, pos: () => number): void {
@@ -47,8 +47,7 @@ export class MathWidget extends RevealWidget {
   constructor(
     readonly tex: string,
     readonly display: boolean,
-    readonly macros: Record<string, string>,
-    readonly macrosKey: string,
+    readonly ctx: RenderContext,
     revealAt: number,
     readonly preview = false
   ) {
@@ -56,13 +55,13 @@ export class MathWidget extends RevealWidget {
   }
 
   eq(other: MathWidget): boolean {
-    return other.tex === this.tex && other.display === this.display && other.preview === this.preview && other.macrosKey === this.macrosKey
+    return other.tex === this.tex && other.display === this.display && other.preview === this.preview && other.ctx.key === this.ctx.key
   }
 
   toDOM(view: EditorView): HTMLElement {
     const el = document.createElement(this.display ? 'div' : 'span')
     el.className = this.preview ? 'cm-v-math-preview' : this.display ? 'cm-v-math-display' : 'cm-v-math-inline'
-    el.innerHTML = renderMath(this.tex, this.display, this.macros, this.macrosKey)
+    el.innerHTML = renderMath(this.tex, this.display, this.ctx.macros, this.ctx.key)
     return this.preview ? el : this.attach(el, view)
   }
 
@@ -118,19 +117,49 @@ export class TextWidget extends WidgetType {
 export class BulletWidget extends WidgetType {
   constructor(
     readonly html: string,
-    readonly custom: boolean
+    readonly custom: boolean,
+    readonly term = false
   ) {
     super()
   }
 
   eq(other: BulletWidget): boolean {
-    return other.html === this.html && other.custom === this.custom
+    return other.html === this.html && other.custom === this.custom && other.term === this.term
   }
 
   toDOM(): HTMLElement {
     const el = document.createElement('span')
-    el.className = `cm-v-bullet${this.custom ? ' custom' : ''}`
+    el.className = `cm-v-bullet${this.custom ? ' custom' : ''}${this.term ? ' term' : ''}`
     el.innerHTML = this.html
+    return el
+  }
+}
+
+/** A line break in the middle of a source line: Street 1 \\ 8000 Zürich. */
+export class BreakWidget extends WidgetType {
+  eq(): boolean {
+    return true
+  }
+
+  toDOM(): HTMLElement {
+    return document.createElement('br')
+  }
+}
+
+/** Horizontal space: \hspace{1cm}. */
+export class SpaceWidget extends WidgetType {
+  constructor(readonly width: string) {
+    super()
+  }
+
+  eq(other: SpaceWidget): boolean {
+    return other.width === this.width
+  }
+
+  toDOM(): HTMLElement {
+    const el = document.createElement('span')
+    el.className = 'cm-v-space'
+    el.style.width = this.width
     return el
   }
 }
@@ -188,17 +217,18 @@ export interface TableSpec {
   rows: TableRow[]
   colAligns?: ('left' | 'center' | 'right')[]
   hasRules?: boolean
+  /** The width given to tabular* or tabularx. */
+  width?: string
 }
 
 function tableElement(
-  rows: TableRow[],
-  macros: Record<string, string>,
-  macrosKey: string,
-  colAligns?: ('left' | 'center' | 'right')[],
-  hasRules = false
+  ctx: RenderContext,
+  { rows, colAligns, hasRules, width }: TableSpec
 ): HTMLElement {
   const table = document.createElement('table')
   table.className = `cm-v-table${hasRules ? ' ruled' : ' borderless'}`
+  const css = width ? cssLength(width) : null
+  if (css) table.style.width = css
   const body = document.createElement('tbody')
   for (const row of rows) {
     if (row.cells.length === 0) {
@@ -214,7 +244,7 @@ function tableElement(
       if (cell.span > 1) td.colSpan = cell.span
       const align = cell.align ?? colAligns?.[colIdx]
       if (align) td.style.textAlign = align
-      td.innerHTML = renderInline(cell.tex, macros, macrosKey)
+      td.innerHTML = renderInline(cell.tex, ctx)
       tr.appendChild(td)
       colIdx += cell.span
     }
@@ -226,11 +256,8 @@ function tableElement(
 
 export class TableWidget extends RevealWidget {
   constructor(
-    readonly rows: TableRow[],
-    readonly colAligns: ('left' | 'center' | 'right')[] | undefined,
-    readonly hasRules: boolean,
-    readonly macros: Record<string, string>,
-    readonly macrosKey: string,
+    readonly spec: TableSpec,
+    readonly ctx: RenderContext,
     revealAt: number
   ) {
     super(revealAt)
@@ -238,17 +265,14 @@ export class TableWidget extends RevealWidget {
 
   eq(other: TableWidget): boolean {
     return (
-      other.macrosKey === this.macrosKey &&
-      other.hasRules === this.hasRules &&
-      JSON.stringify(other.colAligns) === JSON.stringify(this.colAligns) &&
-      JSON.stringify(other.rows) === JSON.stringify(this.rows)
+      other.ctx.key === this.ctx.key && JSON.stringify(other.spec) === JSON.stringify(this.spec)
     )
   }
 
   toDOM(view: EditorView): HTMLElement {
     const wrap = document.createElement('div')
-    wrap.className = `cm-v-table-wrap${this.hasRules ? ' ruled' : ' borderless'}`
-    wrap.appendChild(tableElement(this.rows, this.macros, this.macrosKey, this.colAligns, this.hasRules))
+    wrap.className = `cm-v-table-wrap${this.spec.hasRules ? ' ruled' : ' borderless'}`
+    wrap.appendChild(tableElement(this.ctx, this.spec))
     return this.attach(wrap, view)
   }
 
@@ -257,10 +281,42 @@ export class TableWidget extends RevealWidget {
   }
 }
 
+function drawingElement(name: string): HTMLElement {
+  const el = document.createElement('div')
+  el.className = 'cm-v-image-missing'
+  el.textContent = `Drawing (${name}), shown in the PDF`
+  return el
+}
+
+/** Stands for TikZ code, which only LaTeX can draw. */
+export class DrawingWidget extends RevealWidget {
+  constructor(
+    readonly name: string,
+    revealAt: number
+  ) {
+    super(revealAt)
+  }
+
+  eq(other: DrawingWidget): boolean {
+    return other.name === this.name
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const el = document.createElement('div')
+    el.className = 'cm-v-drawing'
+    el.appendChild(drawingElement(this.name))
+    return this.attach(el, view)
+  }
+}
+
 export interface FloatContent {
   kind: 'figure' | 'table'
   graphics: { path: string; options: string }[]
   tables: TableSpec[]
+  drawings: string[]
+  /** Other text in the environment, such as a source or a note, above and below the picture. */
+  above: string
+  below: string
   caption: string | null
   label: string | null
 }
@@ -269,8 +325,7 @@ export interface FloatContent {
 export class FloatWidget extends RevealWidget {
   constructor(
     readonly content: FloatContent,
-    readonly macros: Record<string, string>,
-    readonly macrosKey: string,
+    readonly ctx: RenderContext,
     readonly images: ImageSource,
     revealAt: number
   ) {
@@ -278,7 +333,7 @@ export class FloatWidget extends RevealWidget {
   }
 
   eq(other: FloatWidget): boolean {
-    return other.macrosKey === this.macrosKey && JSON.stringify(other.content) === JSON.stringify(this.content)
+    return other.ctx.key === this.ctx.key && JSON.stringify(other.content) === JSON.stringify(this.content)
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -288,7 +343,7 @@ export class FloatWidget extends RevealWidget {
       if (this.content.caption === null && !this.content.label) return null
       const cap = document.createElement('figcaption')
       const name = this.content.kind === 'figure' ? 'Figure' : 'Table'
-      cap.innerHTML = `<b>${name}:</b> ${this.content.caption !== null ? renderInline(this.content.caption, this.macros, this.macrosKey) : ''}`
+      cap.innerHTML = `<b>${name}:</b> ${this.content.caption !== null ? renderInline(this.content.caption, this.ctx) : ''}`
       if (this.content.label) cap.innerHTML += ` <span class="cm-v-chip cm-v-label">${escapeHtml(this.content.label)}</span>`
       return cap
     }
@@ -297,9 +352,19 @@ export class FloatWidget extends RevealWidget {
     if (cap && this.content.kind === 'table') fig.appendChild(cap)
     const media = document.createElement('div')
     media.className = 'cm-v-float-media'
+    const note = (html: string) => {
+      if (!html) return
+      const el = document.createElement('div')
+      el.className = 'cm-v-float-note'
+      el.innerHTML = html
+      fig.appendChild(el)
+    }
+    note(this.content.above)
     for (const g of this.content.graphics) media.appendChild(imageElement(g.path, g.options, this.images))
-    for (const t of this.content.tables) media.appendChild(tableElement(t.rows, this.macros, this.macrosKey, t.colAligns, t.hasRules))
+    for (const t of this.content.tables) media.appendChild(tableElement(this.ctx, t))
+    for (const name of this.content.drawings) media.appendChild(drawingElement(name))
     if (media.childNodes.length) fig.appendChild(media)
+    note(this.content.below)
     if (cap && this.content.kind === 'figure') fig.appendChild(cap)
     return this.attach(fig, view)
   }
@@ -314,15 +379,14 @@ export class TitleWidget extends RevealWidget {
     readonly title: string | undefined,
     readonly author: string | undefined,
     readonly date: string | undefined,
-    readonly macros: Record<string, string>,
-    readonly macrosKey: string,
+    readonly ctx: RenderContext,
     revealAt: number
   ) {
     super(revealAt)
   }
 
   eq(other: TitleWidget): boolean {
-    return other.title === this.title && other.author === this.author && other.date === this.date && other.macrosKey === this.macrosKey
+    return other.title === this.title && other.author === this.author && other.date === this.date && other.ctx.key === this.ctx.key
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -332,7 +396,7 @@ export class TitleWidget extends RevealWidget {
       if (tex === undefined && fallback === undefined) return
       const d = document.createElement('div')
       d.className = cls
-      d.innerHTML = tex !== undefined ? renderInline(tex, this.macros, this.macrosKey) : fallback!
+      d.innerHTML = tex !== undefined ? renderInline(tex, this.ctx) : fallback!
       el.appendChild(d)
     }
     line('cm-v-title', this.title, '<span class="cm-v-dim">No \\title set</span>')
@@ -347,15 +411,14 @@ export class EnvWidget extends RevealWidget {
   constructor(
     readonly name: string,
     readonly title: string | undefined,
-    readonly macros: Record<string, string>,
-    readonly macrosKey: string,
+    readonly ctx: RenderContext,
     revealAt: number
   ) {
     super(revealAt)
   }
 
   eq(other: EnvWidget): boolean {
-    return other.name === this.name && other.title === this.title && other.macrosKey === this.macrosKey
+    return other.name === this.name && other.title === this.title && other.ctx.key === this.ctx.key
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -363,7 +426,7 @@ export class EnvWidget extends RevealWidget {
     const base = this.name.replace(/\*$/, '')
     el.className = `cm-v-env-label cm-v-env-${base}`
     const label = base.charAt(0).toUpperCase() + base.slice(1)
-    el.innerHTML = escapeHtml(label) + (this.title ? ` <span class="cm-v-env-title">(${renderInline(this.title, this.macros, this.macrosKey)})</span>` : '')
+    el.innerHTML = escapeHtml(label) + (this.title ? ` <span class="cm-v-env-title">(${renderInline(this.title, this.ctx)})</span>` : '')
     return this.attach(el, view)
   }
 
@@ -437,23 +500,24 @@ export class CommentWidget extends RevealWidget {
 export class RuleWidget extends RevealWidget {
   constructor(
     readonly width: string | undefined,
+    readonly alone: boolean,
     revealAt: number
   ) {
     super(revealAt)
   }
 
   eq(other: RuleWidget): boolean {
-    return other.width === this.width
+    return other.width === this.width && other.alone === this.alone
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const wrap = document.createElement('div')
-    wrap.className = 'cm-v-rule-wrap'
-    const hr = document.createElement('hr')
-    hr.className = 'cm-v-rule'
-    const frac = this.width ? /^([\d.]+)\s*\\(?:line|text|column)width$/.exec(this.width)?.[1] : undefined
-    if (frac) hr.style.width = `${Math.min(100, Math.max(10, Number(frac) * 100))}%`
-    wrap.appendChild(hr)
+    // A rule on its own line gets room to click; one next to text sits on the baseline.
+    const wrap = document.createElement(this.alone ? 'div' : 'span')
+    if (this.alone) wrap.className = 'cm-v-rule-wrap'
+    const rule = document.createElement('span')
+    rule.className = 'cm-v-rule'
+    rule.style.width = (this.width && cssLength(this.width)) || '100%'
+    wrap.appendChild(rule)
     return this.attach(wrap, view)
   }
 }

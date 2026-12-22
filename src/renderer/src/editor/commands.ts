@@ -3,7 +3,7 @@ import { type ChangeSpec, EditorSelection, type EditorState, type TransactionSpe
 import type { EditorView } from '@codemirror/view'
 import { proseWordTokens } from '@shared/spellScan'
 import { groupEnd, parseVisual, type VisualDoc, type VNode } from '@shared/visualParse'
-import { envPairs, liftItem, planEnter, wrapperOf } from './visual/edits'
+import { bodyStart, envPairs, liftItem, planEnter, wrapperOf } from './visual/edits'
 
 /**
  * Formatting actions for the editor toolbar. They edit LaTeX source, so they work the
@@ -31,7 +31,7 @@ function run(view: EditorView, spec: TransactionSpec | null): void {
 const SAME_STYLE: Record<string, string[]> = { textbf: ['bold'], textit: ['italic', 'emph'] }
 
 /** Nodes \textbf{...} may not contain; formatting goes around them instead. */
-const BARRIERS = new Set<VNode['kind']>(['item', 'begin', 'end', 'comment', 'table', 'include', 'maketitle', 'rule'])
+const BARRIERS = new Set<VNode['kind']>(['item', 'begin', 'end', 'comment', 'table', 'include', 'maketitle', 'rule', 'drawing'])
 
 /** `{...}` groups between two positions, with the command they belong to. */
 function braceGroups(text: string, from: number, to: number): { open: number; close: number; start: number }[] {
@@ -165,7 +165,7 @@ function planFormat(state: EditorState, parse: VisualDoc, cmd: string, range: Sp
     }
   }
   const inner = wrappers.filter((w) => intersects(w, area))
-  const structural = new Set(parse.nodes.filter((n) => n.kind === 'section' || n.kind === 'caption').map((n) => n.from))
+  const structural = new Set(parse.nodes.filter((n) => n.kind === 'section' || n.kind === 'caption' || n.kind === 'verb').map((n) => n.from))
   for (let again = true; again; ) {
     again = false
     for (const w of [...inner]) {
@@ -476,8 +476,7 @@ export function insertList(view: EditorView, kind: 'itemize' | 'enumerate'): voi
 
 /** A position in the body of the document: nothing can be inserted before \begin{document}. */
 function bodyPosition(state: EditorState, parse: VisualDoc, pos: number): number {
-  if (!parse.preamble || pos > parse.preamble.to) return pos
-  return Math.min(state.doc.lineAt(parse.preamble.to).to + 1, state.doc.length)
+  return !parse.preamble || pos > parse.preamble.to ? pos : bodyStart(state, parse)
 }
 
 /** Moves a position out of tables, figures and equations, which cannot hold another block. */
