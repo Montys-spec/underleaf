@@ -3,7 +3,10 @@
 - **Your edits are safe.** Nothing you typed gets lost when you switch projects, close the window or quit.
 - **No surprise overwrites.** If another program changes a file you have open, Underleaf never overwrites it: you choose which version to keep.
 - **Old files stay as they are.** Older text encodings and Windows line endings are kept when you save.
-- **Discard uses the Trash,** so you can get a file back if you change your mind.
+- **Errors you can understand.** Underleaf explains in plain words what is wrong and points at the right line. While something is broken, the last PDF that worked stays on screen.
+- **A calmer window.** Nothing is cut off in small windows, everything works with the keyboard, and the wording is plainer. "Source control" is now called "Versions".
+- **Better PDF view.** Every document remembers its page and zoom, search finds words with umlauts and across line breaks, and there is a Back button after following a link.
+- **Undoing a file's changes moves the current version to the Trash,** so you can get it back.
 - **Safer with downloaded projects.** Underleaf asks before running a project's own build scripts.
 - **A much better Visual Editor for CVs and letters.** They now look a lot closer to the finished page.
 
@@ -11,7 +14,7 @@ Also new since 0.4.0:
 
 - **Save PDF button** puts the PDF next to your .tex file. This no longer happens after every compile; you can turn that back on under Settings → Advanced build options.
 - **Quick Open (⌘P)** jumps to any file or section.
-- **Find in the PDF (⌥⌘F)** and a dark reading mode for the PDF.
+- **Find in the PDF (⌥⌘F)** and dark pages.
 - **Outline across all chapter files,** and a status bar with word count and spelling language.
 
 **Underleaf now needs macOS 13 (Ventura) or newer.**

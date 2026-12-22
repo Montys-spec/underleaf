@@ -21,18 +21,20 @@ with your own TeX installation. No account, no subscription, your files stay whe
   Recompile builds that file; otherwise it builds the project's main file. `% !TEX program` and
   `% !TEX root` are followed, and files that load `fontspec` switch to XeLaTeX on their own.
 - **Save PDF.** One click puts the finished PDF next to your .tex file, ready to send. To have that
-  happen after every compile without errors, turn on *Auto-save PDF* under Settings → Advanced build
-  options.
+  happen after every compile without errors, turn on *Save the PDF next to the .tex file
+  automatically* under Settings → Advanced build options.
 - **Your work is safe.** Edits save themselves, also when you switch projects, close the window or
   quit. If another program changed a file you are editing, Underleaf asks which version to keep
   instead of overwriting either one. Older text encodings and Windows line endings stay as they are.
 - **Careful with downloaded projects.** A LaTeX project can contain scripts that run programs on
   your Mac. Underleaf asks before it runs a project's own build scripts; only say yes if you trust
   where the project came from.
-- **Readable errors.** The TeX log becomes clickable cards (errors, warnings, bad boxes), and the
-  lines are underlined in the editor. F8 jumps to the next one.
-- **PDF viewer.** Search in the PDF (⌥⌘F), zoom, fit to width or whole page, jump to a page, a dark
-  reading mode, selectable text, clickable links and cross-references, export, open in Preview.
+- **Readable errors.** Each problem becomes a clickable card that explains in plain words what is
+  wrong and how to fix it, and its line is underlined in the editor. F8 jumps to the next one. While
+  something is broken, the last PDF that worked stays visible, marked *Outdated*.
+- **PDF viewer.** Search in the PDF (⌥⌘F), zoom, fit to width or whole page, jump to a page, dark
+  pages, selectable text, clickable links and cross-references (with a way back), export, open in
+  Preview.
 - **SyncTeX.** Double-click the PDF to jump to the source; ⌘J shows the cursor's spot in the PDF.
 - **Smart editing with [texlab](https://github.com/latex-lsp/texlab)** (included in the app). Completion of commands,
   environments, `\ref` labels (with their numbers), `\cite` keys and file names; hover previews of
@@ -46,8 +48,8 @@ with your own TeX installation. No account, no subscription, your files stay whe
   and replace works across the whole project.
 - **Status bar.** Shows the word count of the file or your selection, the spelling language (click
   to change it) and what the compiler is doing. Click the word count for the whole project (texcount).
-- **Source control.** Create a git repository, see what changed, stage or discard single files,
-  commit, push and pull.
+- **Versions.** Save a version of your work whenever you like, see what changed, undo the changes in
+  a single file, and sync with GitHub. It is plain Git: commit, stage, push and pull.
 - **Light and dark themes**, following macOS by default.
 
 ## Install (for friends)
@@ -119,18 +121,18 @@ certificate to the workflow.
 
 | Shortcut | Action |
 | --- | --- |
-| ⌘S / ⌘↵ | Save and recompile |
+| ⌘S / ⌘↵ / ⌘R | Save and recompile |
 | ⌘J | Show cursor position in the PDF |
 | Double-click PDF | Jump to the source line |
 | ⌘P | Quick Open: go to a file or section |
-| ⇧⌘V | Switch between Code and Visual Editor |
+| ⌥⌘1 / ⌥⌘2 / ⇧⌘V | Code Editor / Visual Editor / switch between them |
 | F8 / ⇧F8 | Next / previous error |
 | ⌥⌘F | Find in the PDF |
-| ⌘L | Toggle logs |
-| ⌘\ | Toggle sidebar |
+| ⌘L | Show or hide the build messages |
+| ⌃⌘S / ⌘\ | Show or hide the sidebar |
 | ⇧⌘F | Search the project |
-| ⇧⌘G | Source control |
-| ⇧⌘O | Toggle file outline |
+| ⇧⌘G | Versions (Git) |
+| ⇧⌘O | Show or hide the outline |
 | ⇧⌘C | Word count |
 | ⇧⌘E | Export PDF |
 | ⌘B / ⌘I | Wrap selection in `\textbf{}` / `\textit{}` |
