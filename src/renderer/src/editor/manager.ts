@@ -5,7 +5,7 @@ import type { LogEntry } from '@shared/types'
 import type { LspDiagnostic } from '../lsp/texlab'
 import { baseExtensions, type EditorHooks, type EditorSyntax } from './latex'
 import { refreshSpelling } from './spell'
-import { refreshVisualMacros, visualEditor } from './visual/visual'
+import { initialCursor, refreshVisualMacros, visualEditor } from './visual/visual'
 import type { ImageSource } from './visual/widgets'
 
 interface Doc {
@@ -161,6 +161,9 @@ export class EditorManager {
       state = state.update({
         effects: [lspCompartment.reconfigure(this.lspFor(path)), visualCompartment.reconfigure(LATEX_EXT.test(path) ? this.visual : [])]
       }).state
+      // The preamble shows folded at the top, so start in the text below it.
+      const cursor = initialCursor(state)
+      if (cursor !== null) state = state.update({ selection: { anchor: cursor } }).state
       this.docs.set(path, { state, savedDoc, scrollTop: 0 })
       this.refreshDiagnostics(path)
     }
@@ -312,6 +315,9 @@ export class EditorManager {
     for (const path of this.docs.keys()) {
       if (!LATEX_EXT.test(path)) continue
       this.update(path, () => ({ effects: visualCompartment.reconfigure(this.visual) }))
+      const state = path === this.active ? this.view.state : this.docs.get(path)!.state
+      const cursor = initialCursor(state)
+      if (cursor !== null) this.update(path, () => ({ selection: { anchor: cursor } }))
     }
     if (this.active) requestAnimationFrame(() => this.view.requestMeasure())
   }

@@ -2,7 +2,7 @@ import { redo, undo } from '@codemirror/commands'
 import { memo, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { nextIndex } from '@shared/listNav'
 import { editorToolbarLayout } from '@shared/paneLayout'
-import { currentHeading, HEADINGS, insertFigure, insertLink, insertList, insertMath, insertReference, insertTable, setHeading, toggleCommand } from '../editor/commands'
+import { currentHeading, headingsFor, insertFigure, insertLink, insertList, insertMath, insertReference, insertTable, setHeading, toggleCommand } from '../editor/commands'
 import type { EditorManager } from '../editor/manager'
 import { usePopover, useWidth } from './focus'
 import { BulletListIcon, ChevronDownIcon, ImageIcon, LinkIcon, NumberListIcon, PlusIcon, QuoteIcon, RedoIcon, TableIcon, TagIcon, UndoIcon, UploadIcon } from './icons'
@@ -100,7 +100,7 @@ export const EditorToolbar = memo(function EditorToolbar({ manager, mode, images
       {group('history')}
       <div className="tb-group tb-group-select">
         <select className="tb-select" value={heading} title="Text style" aria-label="Text style" onChange={(e) => setHeading(view, e.target.value)}>
-          {HEADINGS.map((h) => (
+          {headingsFor(view.state).map((h) => (
             <option key={h.value} value={h.value}>
               {h.label}
             </option>
