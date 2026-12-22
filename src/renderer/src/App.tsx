@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ProjectInfo, RecentProject } from '@shared/types'
-import { errorMessage, TemplateDialog } from './components/Dialogs'
-import { FolderIcon, LeafIcon, NewFolderIcon } from './components/icons'
+import { MACTEX_URL } from '@shared/buildStatus'
+import { errorMessage, ShortcutsDialog, TemplateDialog } from './components/Dialogs'
+import { dialogOpen } from './components/focus'
+import { CheckIcon, FolderIcon, LeafIcon, NewFolderIcon, WarningIcon } from './components/icons'
 import { Workspace, type LeaveTarget } from './components/Workspace'
 
 const api = window.underleaf
@@ -12,6 +14,9 @@ export default function App() {
   const [ready, setReady] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [pickTemplate, setPickTemplate] = useState(false)
+  const [shortcuts, setShortcuts] = useState(false)
+  /** Whether LaTeX is installed; null until that is known. */
+  const [hasLatex, setHasLatex] = useState<boolean | null>(null)
   /** Counts opened projects, so opening the same folder again also starts a fresh workspace. */
   const opened = useRef(0)
 
@@ -41,14 +46,26 @@ export default function App() {
   useEffect(
     () =>
       api.onMenu((cmd) => {
+        if (cmd === 'shortcuts' && !dialogOpen()) setShortcuts(true)
         // While a project is open the workspace handles these, after saving its edits.
         if (project) return
+        if (dialogOpen() && cmd !== 'open-pending') return
+        if (cmd === 'close-tab') api.closeWindow()
         if (cmd === 'open-project') void run(() => api.openProjectDialog())
         if (cmd === 'new-project') setPickTemplate(true)
         if (cmd === 'open-pending') void run(() => api.getInitialProject())
       }),
     [project, run]
   )
+
+  // Checked again when the window gets the focus back, for example after installing MacTeX.
+  useEffect(() => {
+    if (project) return
+    const check = () => void api.hasLatex().then(setHasLatex, () => {})
+    check()
+    window.addEventListener('focus', check)
+    return () => window.removeEventListener('focus', check)
+  }, [project])
 
   useEffect(() => {
     if (project) return
@@ -84,11 +101,14 @@ export default function App() {
     />
   )
 
+  const shortcutsDialog = shortcuts && <ShortcutsDialog onClose={() => setShortcuts(false)} />
+
   if (project)
     return (
       <>
         <Workspace key={`${opened.current}:${project.root}`} initial={project} onLeave={leave} />
         {templateDialog}
+        {shortcutsDialog}
         {error && (
           <div className="toast" role="alert" onClick={() => setError(null)}>
             {error}
@@ -118,15 +138,27 @@ export default function App() {
           </button>
         </div>
         {error && <p className="form-error">{error}</p>}
+        {hasLatex === false && (
+          <div className="latex-note missing">
+            <WarningIcon size={16} />
+            <p>
+              <b>LaTeX is not installed yet.</b> You can write without it, but making PDFs needs MacTeX, which is free.
+            </p>
+            <a className="btn btn-small" href={MACTEX_URL} target="_blank" rel="noreferrer">
+              Get MacTeX
+            </a>
+          </div>
+        )}
         {templateDialog}
+        {shortcutsDialog}
         <h3>Recent projects</h3>
         {recent.length === 0 ? (
-          <p className="welcome-empty">Projects you open will appear here. Any folder with .tex files works.</p>
+          <p className="welcome-empty">Projects you open appear here. Any folder with .tex files works.</p>
         ) : (
           <ul className="recent-list">
             {recent.map((r) => (
               <li key={r.root}>
-                <button onClick={() => void run(() => api.openProject(r.root))}>
+                <button onClick={() => void run(() => api.openProject(r.root))} title={r.root}>
                   <FolderIcon size={16} />
                   <span className="recent-name">{r.name}</span>
                   <span className="recent-path">{r.root.replace(/^\/Users\/[^/]+/, '~')}</span>
@@ -135,6 +167,11 @@ export default function App() {
               </li>
             ))}
           </ul>
+        )}
+        {hasLatex && (
+          <p className="latex-note">
+            <CheckIcon size={14} /> LaTeX is installed, everything is ready.
+          </p>
         )}
       </div>
     </div>
@@ -146,8 +183,8 @@ function relativeTime(ts: number): string {
   if (mins < 1) return 'just now'
   if (mins < 60) return `${mins} min ago`
   const hours = Math.round(mins / 60)
-  if (hours < 24) return `${hours} h ago`
+  if (hours < 24) return hours === 1 ? '1 hour ago' : `${hours} hours ago`
   const days = Math.round(hours / 24)
-  if (days < 30) return `${days} d ago`
+  if (days < 30) return days === 1 ? 'yesterday' : `${days} days ago`
   return new Date(ts).toLocaleDateString()
 }

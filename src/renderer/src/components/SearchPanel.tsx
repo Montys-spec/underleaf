@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { SearchFileResult, SearchOptions } from '@shared/types'
 import { errorMessage } from './Dialogs'
+import { moveFocus, returnFocus } from './focus'
 import { ChevronIcon, fileIconFor } from './icons'
 
 interface Props {
@@ -88,25 +89,38 @@ export function SearchPanel({ focusSeq, getDirtyOverrides, beforeReplace, onOpen
   )
 
   return (
-    <div className="search-panel">
+    <div
+      className="search-panel"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          returnFocus(null)
+          return
+        }
+        // From the search field ↓ enters the results; ↑ on the first result leads back.
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+        const results = e.currentTarget.querySelectorAll<HTMLElement>('.search-file-header, .search-match')
+        moveFocus(e, [input.current!, ...results])
+      }}
+    >
       <div className="pane-header">
-        <span className="pane-title">Search project</span>
+        <span className="pane-title">Find in all files</span>
       </div>
       <div className="search-form">
         <div className="search-input-row">
-          <input ref={input} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search" spellCheck={false} onKeyDown={(e) => e.key === 'Enter' && run()} />
+          <input ref={input} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find" aria-label="Find" spellCheck={false} onKeyDown={(e) => e.key === 'Enter' && run()} />
           {toggle('caseSensitive', 'Aa', 'Match case')}
           {toggle('wholeWord', 'ab', 'Whole word')}
           {toggle('regex', '.*', 'Regular expression')}
         </div>
         <div className="search-input-row">
-          <input value={replacement} onChange={(e) => setReplacement(e.target.value)} placeholder="Replace" spellCheck={false} />
-          <button className="btn btn-small" disabled={!total} onClick={replaceAll} title="Replace all matches in the project">
+          <input value={replacement} onChange={(e) => setReplacement(e.target.value)} placeholder="Replace with" aria-label="Replace with" spellCheck={false} />
+          <button className="btn btn-small" disabled={!total} onClick={replaceAll} title="Replace every match in the project">
             Replace all
           </button>
         </div>
         <div className="search-summary">
-          {error ? <span className="form-error">{error}</span> : busy ? 'Searching…' : results ? `${total} result${total === 1 ? '' : 's'} in ${results.length} file${results.length === 1 ? '' : 's'}` : ''}
+          {error ? <span className="form-error">{error}</span> : busy ? 'Searching…' : results ? total === 0 ? 'Nothing found.' : `${total} result${total === 1 ? '' : 's'} in ${results.length} file${results.length === 1 ? '' : 's'}` : ''}
         </div>
       </div>
       <div className="search-results">
@@ -117,6 +131,8 @@ export function SearchPanel({ focusSeq, getDirtyOverrides, beforeReplace, onOpen
             <div key={r.file} className="search-file">
               <button
                 className="search-file-header"
+                aria-expanded={!isCollapsed}
+                title={r.file}
                 onClick={() =>
                   setCollapsed((prev) => {
                     const next = new Set(prev)

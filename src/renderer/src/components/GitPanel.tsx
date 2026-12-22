@@ -5,11 +5,11 @@ import { errorMessage } from './Dialogs'
 import { DiscardIcon, DownIcon, MinusIcon, PlusIcon, RefreshIcon, UpIcon } from './icons'
 
 const STATUS_LABEL: Record<string, { label: string; cls: string }> = {
-  M: { label: 'M', cls: 'modified' },
-  A: { label: 'A', cls: 'added' },
-  D: { label: 'D', cls: 'deleted' },
-  R: { label: 'R', cls: 'renamed' },
-  '?': { label: 'U', cls: 'added' }
+  M: { label: 'Changed', cls: 'modified' },
+  A: { label: 'New', cls: 'added' },
+  D: { label: 'Deleted', cls: 'deleted' },
+  R: { label: 'Renamed', cls: 'renamed' },
+  '?': { label: 'New', cls: 'added' }
 }
 
 function describeCode(code: string) {
@@ -31,6 +31,17 @@ interface Props {
   onNotify: (message: string) => void
   onConfirmDiscard: (path: string, run: () => Promise<void>) => void
   onDiscarded: (path: string) => Promise<void>
+}
+
+/** The file name first, because the end of a long path is what tells files apart. */
+function GitPath({ path }: { path: string }) {
+  const slash = path.lastIndexOf('/')
+  return (
+    <>
+      <span className="git-path">{path.slice(slash + 1)}</span>
+      {slash > 0 && <span className="git-dir">{path.slice(0, slash)}</span>}
+    </>
+  )
 }
 
 /** Source-control view: per-file stage/unstage/discard, commit, push/pull, history. */
@@ -73,7 +84,7 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
     return (
       <div className="git-panel">
         <div className="pane-header">
-          <span className="pane-title">Source control</span>
+          <span className="pane-title">Versions</span>
         </div>
       </div>
     )
@@ -86,22 +97,22 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
   const commitCount = staged.length > 0 ? staged.length : status.changes.length
   const commitLabel =
     busy === 'commit'
-      ? 'Committing…'
-      : staged.length > 0
-        ? `Commit ${staged.length} staged`
-        : `Commit ${commitCount} change${commitCount === 1 ? '' : 's'}`
+      ? 'Saving…'
+      : commitCount === 0
+        ? 'Nothing to save'
+        : `Save version (${commitCount} file${commitCount === 1 ? '' : 's'})`
 
   return (
     <div className="git-panel">
       <div className="pane-header">
-        <span className="pane-title">Source control</span>
+        <span className="pane-title">Versions</span>
         <div className="pane-actions">
           {status.isRepo && !status.untrusted && status.hasRemote && (
             <>
-              <button className="icon-btn" title="Pull" disabled={!!busy} onClick={() => act('pull', () => window.underleaf.gitPull(), 'Pulled latest changes.')}>
+              <button className="icon-btn" title="Get the latest version (git pull)" disabled={!!busy} onClick={() => act('pull', () => window.underleaf.gitPull(), 'You have the latest version.')}>
                 <DownIcon />
               </button>
-              <button className="icon-btn" title="Push" disabled={!!busy} onClick={() => act('push', () => window.underleaf.gitPush(), 'Pushed to remote.')}>
+              <button className="icon-btn" title="Send your versions (git push)" disabled={!!busy} onClick={() => act('push', () => window.underleaf.gitPush(), 'Your versions were sent.')}>
                 <UpIcon />
               </button>
             </>
@@ -112,13 +123,13 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
         </div>
       </div>
 
-      {!status.available && <p className="panel-note">Git is not installed. Run <code>xcode-select --install</code> in Terminal to get it.</p>}
+      {!status.available && <p className="panel-note">Versions need Git, which is not installed. Run <code>xcode-select --install</code> in Terminal to get it.</p>}
 
       {status.available && !status.isRepo && (
         <div className="panel-note">
-          <p>This project is not under version control yet. Git keeps a history of your changes and lets you sync with GitHub.</p>
-          <button className="btn btn-primary" disabled={!!busy} onClick={() => act('init', () => window.underleaf.gitInit(), 'Repository created.')}>
-            Initialize repository
+          <p>Keep a history of your work: save a version whenever you like, see what changed, and go back if something goes wrong. Uses Git, so you can also sync with GitHub.</p>
+          <button className="btn btn-primary" disabled={!!busy} onClick={() => act('init', () => window.underleaf.gitInit(), 'Versions are on for this project.')}>
+            Start tracking versions
           </button>
         </div>
       )}
@@ -130,7 +141,7 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
             you trust where the project came from.
           </p>
           <button
-            className="btn btn-primary"
+            className="btn"
             disabled={!!busy}
             onClick={() => act('trust', () => window.underleaf.trustProject({ git: status.untrusted!.hash }))}
           >
@@ -144,12 +155,13 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
         <div className="git-body">
           <div className="git-branch">
             On <b>{status.branch || 'main'}</b>
-            {status.ahead > 0 && <span className="git-sync"> · {status.ahead} to push</span>}
-            {status.behind > 0 && <span className="git-sync"> · {status.behind} to pull</span>}
+            {status.ahead > 0 && <span className="git-sync"> · {status.ahead} to send</span>}
+            {status.behind > 0 && <span className="git-sync"> · {status.behind} to get</span>}
           </div>
           <textarea
             className="git-message"
-            placeholder="Describe your changes"
+            placeholder="What did you change?"
+            aria-label="What did you change?"
             value={message}
             onChange={(e) => setMessage(e.target.value)}
             onKeyDown={(e) => {
@@ -174,10 +186,10 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
                   await window.underleaf.gitCommit(message)
                   setMessage('')
                 },
-                'Changes committed.'
+                'Version saved.'
               )
             }
-            title={staged.length > 0 ? 'Commit staged changes (⌘↵)' : 'Commit all changes (⌘↵)'}
+            title={staged.length > 0 ? 'Commit the files you picked (⌘↵)' : 'Commit all changed files (⌘↵)'}
           >
             {commitLabel}
           </button>
@@ -185,31 +197,31 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
 
           {hasGeneratedPdf && (
             <div className="git-tip">
-              <span>Generated PDFs are tracked by Git while “Save PDF” is on.</span>
+              <span>Saved PDFs are included in your versions.</span>
               <button
                 className="btn btn-small"
                 disabled={!!busy}
-                onClick={() => act('ignore', () => window.underleaf.gitIgnorePattern('*.pdf'), 'Added *.pdf to .gitignore.')}
+                onClick={() => act('ignore', () => window.underleaf.gitIgnorePattern('*.pdf'), 'PDFs are left out from now on.')}
               >
-                Ignore *.pdf
+                Leave out PDFs
               </button>
             </div>
           )}
 
           {staged.length > 0 && (
             <>
-              <h4 className="git-heading">Staged ({staged.length})</h4>
+              <h4 className="git-heading">Picked for this version ({staged.length})</h4>
               <ul className="git-changes">
                 {staged.map((c) => {
                   const d = describeCode(c.status[0])
                   return (
                     <li key={`staged:${c.path}`} className="git-change-row">
-                      <button className="git-change-main" onClick={() => onShowDiff(c.path)} title={`Show diff for ${c.path}`}>
-                        <span className="git-path">{c.path}</span>
+                      <button className="git-change-main" onClick={() => onShowDiff(c.path)} title={`Show the changes in ${c.path}`}>
+                        <GitPath path={c.path} />
                       </button>
                       <button
                         className="icon-btn git-row-btn"
-                        title="Unstage file"
+                        title="Leave out of this version (unstage)"
                         disabled={!!busy}
                         onClick={() => act('unstage', () => window.underleaf.gitUnstage(c.path))}
                       >
@@ -224,20 +236,20 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
           )}
 
           <h4 className="git-heading">Changes{unstaged.length > 0 ? ` (${unstaged.length})` : ''}</h4>
-          {unstaged.length === 0 && staged.length === 0 && <p className="panel-muted">No uncommitted changes.</p>}
-          {unstaged.length === 0 && staged.length > 0 && <p className="panel-muted">All changes are staged.</p>}
+          {unstaged.length === 0 && staged.length === 0 && <p className="panel-muted">No changes since the last version.</p>}
+          {unstaged.length === 0 && staged.length > 0 && <p className="panel-muted">All changed files are picked.</p>}
           <ul className="git-changes">
             {unstaged.map((c) => {
               const code = c.status === '??' ? '?' : c.status[1]
               const d = describeCode(code)
               return (
                 <li key={`unstaged:${c.path}`} className="git-change-row">
-                  <button className="git-change-main" onClick={() => onShowDiff(c.path)} title={`Show diff for ${c.path}`}>
-                    <span className="git-path">{c.path}</span>
+                  <button className="git-change-main" onClick={() => onShowDiff(c.path)} title={`Show the changes in ${c.path}`}>
+                    <GitPath path={c.path} />
                   </button>
                   <button
                     className="icon-btn git-row-btn"
-                    title="Discard changes"
+                    title="Undo all changes in this file…"
                     disabled={!!busy}
                     onClick={() =>
                       onConfirmDiscard(c.path, async () => {
@@ -252,7 +264,7 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
                   </button>
                   <button
                     className="icon-btn git-row-btn"
-                    title="Stage file"
+                    title="Pick for this version (stage)"
                     disabled={!!busy}
                     onClick={() =>
                       act('stage', async () => {
@@ -269,8 +281,8 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
             })}
           </ul>
 
-          <h4 className="git-heading">History</h4>
-          {status.commits.length === 0 && <p className="panel-muted">No commits yet.</p>}
+          <h4 className="git-heading">Earlier versions</h4>
+          {status.commits.length === 0 && <p className="panel-muted">No versions saved yet.</p>}
           <ul className="git-log">
             {status.commits.map((c) => (
               <li key={c.hash} title={`${c.hash}\n${c.author}`}>

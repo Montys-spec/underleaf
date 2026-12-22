@@ -1,3 +1,4 @@
+import { openSearchPanel } from '@codemirror/search'
 import { findReferences, jumpToDefinition, renameSymbol, serverCompletionSource } from '@codemirror/lsp-client'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { documentLanguage, findOutline, findStructureEvents, type OutlineItem } from '@shared/texScan'
@@ -16,16 +17,18 @@ import type {
 import { fallbackSource, snippetSource } from '../editor/completions'
 import { EditorManager, LATEX_EXT } from '../editor/manager'
 import { forgetWord, ignoreWord, misspelledWordAt, proseSample } from '../editor/spell'
+import { clampEditorShare, MAX_SIDEBAR, MIN_PANE, MIN_SIDEBAR } from '@shared/paneLayout'
 import type { ImageSource } from '../editor/visual/widgets'
 import { TexlabClient } from '../lsp/texlab'
 import { pdfToImageUrl } from '../pdf/thumbnail'
 import { getPrefs, setPrefs, usePrefs, type Prefs } from '../prefs'
 import { load, save } from '../storage'
 import { ContextMenu, type MenuItem, type MenuRequest } from './ContextMenu'
-import { ConfirmDialog, DiffDialog, errorMessage, PromptDialog, SettingsDialog, WordCountDialog, type ConfirmRequest, type PromptRequest } from './Dialogs'
+import { ConfirmDialog, DiffDialog, errorMessage, PromptDialog, SettingsDialog, TemplateDialog, WordCountDialog, type ConfirmRequest, type PromptRequest } from './Dialogs'
 import { BINARY_EXT, EditorPane, IMAGE_EXT } from './EditorPane'
 import { EditorToolbar, type EditorMode } from './EditorToolbar'
 import { FileTree, parentDir } from './FileTree'
+import { dialogOpen } from './focus'
 import { GitPanel } from './GitPanel'
 import { FilesIcon, GitIcon, HomeIcon, LeafIcon, SearchIcon, SettingsIcon, SidebarIcon, TextIcon, WarningIcon } from './icons'
 import { Outline } from './Outline'
@@ -49,6 +52,11 @@ interface Props {
   initial: ProjectInfo
   /** Called after unsaved work is flushed; the parent decides what replaces the workspace. */
   onLeave: (next: LeaveTarget) => void
+}
+
+interface Toast {
+  message: string
+  action?: { label: string; run: () => void }
 }
 
 function joinPath(dir: string, name: string): string {
@@ -128,7 +136,8 @@ export function Workspace({ initial, onLeave }: Props) {
   const [wordCountOpen, setWordCountOpen] = useState(false)
   const [quickOpen, setQuickOpen] = useState(false)
   const [diffPath, setDiffPath] = useState<string | null>(null)
-  const [toast, setToast] = useState<string | null>(null)
+  const [toast, setToast] = useState<Toast | null>(null)
+  const [pickTemplate, setPickTemplate] = useState(false)
   /** A build script whose banner the user closed; it stays skipped. */
   const [hiddenScript, setHiddenScript] = useState<string | null>(null)
   const [sidebarVisible, setSidebarVisible] = useState(() => load('sidebarVisible', true))
@@ -293,10 +302,11 @@ export function Workspace({ initial, onLeave }: Props) {
 
   const relPath = useCallback((abs: string) => (abs.startsWith(initial.root + '/') ? abs.slice(initial.root.length + 1) : null), [initial.root])
 
-  const notify = useCallback((message: string) => {
-    setToast(message)
+  const notify = useCallback((message: string, action?: Toast['action']) => {
+    const next = { message, action }
+    setToast(next)
     window.clearTimeout(toastTimer.current)
-    toastTimer.current = window.setTimeout(() => setToast((t) => (t === message ? null : t)), 5000)
+    toastTimer.current = window.setTimeout(() => setToast((t) => (t === next ? null : t)), action ? 8000 : 5000)
   }, [])
 
   const showError = useCallback((err: unknown) => notify(errorMessage(err)), [notify])
@@ -559,7 +569,7 @@ export function Workspace({ initial, onLeave }: Props) {
     try {
       const boxes = await api.syncForward(path, cur.line, cur.column)
       if (!boxes.length) {
-        notify('No matching place in the PDF. Recompile and try again.')
+        notify('This place is not in the PDF yet. Recompile and try again.')
         return
       }
       setShowLogs(false)
@@ -574,7 +584,7 @@ export function Workspace({ initial, onLeave }: Props) {
       try {
         const hit = await api.syncInverse(page, x, y)
         if (hit) await openAt(hit.file, hit.line, hit.column ? hit.column - 1 : undefined)
-        else notify('No matching source line for this spot.')
+        else notify('No text belongs to this spot in the PDF.')
       } catch (err) {
         showError(err)
       }
@@ -659,6 +669,23 @@ export function Workspace({ initial, onLeave }: Props) {
     [openFile, refresh]
   )
 
+  /** Fills a project that has no LaTeX files yet from a template. */
+  const startFrom = useCallback(
+    async (templateId: string) => {
+      try {
+        const next = await api.addTemplate(templateId)
+        setInfo(next)
+        void refreshPreamble()
+        void refreshProjectOutline()
+        await openFile(next.settings.mainFile)
+        void compile()
+      } catch (err) {
+        showError(err)
+      }
+    },
+    [compile, openFile, refreshPreamble, refreshProjectOutline, showError]
+  )
+
   const newFolder = useCallback(
     (dir: string) =>
       setPrompt({
@@ -731,6 +758,7 @@ export function Workspace({ initial, onLeave }: Props) {
         ),
         confirmLabel: 'Move to Trash',
         danger: true,
+        focusCancel: true,
         onConfirm: async () => {
           await api.trashPath(node.path)
           await closeTabs(
@@ -767,7 +795,7 @@ export function Workspace({ initial, onLeave }: Props) {
       items.push(
         { label: 'New file…', onSelect: () => newFile(dir), separatorBefore: items.length > 0 },
         { label: 'New folder…', onSelect: () => newFolder(dir) },
-        { label: 'Upload files…', onSelect: () => void upload(dir) }
+        { label: 'Add files from your Mac…', onSelect: () => void upload(dir) }
       )
       if (node) {
         items.push(
@@ -789,10 +817,10 @@ export function Workspace({ initial, onLeave }: Props) {
         y,
         items: [
           { label: 'Close', onSelect: () => void closeTabs([path]) },
-          { label: 'Close Others', disabled: others.length === 0, onSelect: () => void closeTabs(others) },
-          { label: 'Close All', onSelect: () => void closeTabs([...tabsRef.current]) },
+          { label: 'Close others', disabled: others.length === 0, onSelect: () => void closeTabs(others) },
+          { label: 'Close all', onSelect: () => void closeTabs([...tabsRef.current]) },
           {
-            label: 'Copy Relative Path',
+            label: 'Copy path',
             separatorBefore: true,
             onSelect: () => {
               void navigator.clipboard.writeText(path)
@@ -934,7 +962,8 @@ export function Workspace({ initial, onLeave }: Props) {
       const first = activeSaved && toOpen.includes(activeSaved) ? activeSaved : toOpen[0]
       if (first) await openFile(first)
     })()
-    void compile()
+    // A project without any LaTeX file shows how to start one instead of an error.
+    if (initial.texFiles.length) void compile()
 
     const unsubStage = api.onCompileStage((e) => setCompileStage(e.stage))
 
@@ -1117,7 +1146,7 @@ export function Workspace({ initial, onLeave }: Props) {
   const savePdfNow = useCallback(async () => {
     try {
       const { path: saved } = await api.savePdfNow()
-      notify(`Saved ${saved}`)
+      notify(`Saved ${saved}`, { label: 'Show in Finder', run: () => void api.revealInFinder(saved).catch(showError) })
       void refresh()
       setGitRefresh((n) => n + 1)
     } catch (err) {
@@ -1137,6 +1166,8 @@ export function Workspace({ initial, onLeave }: Props) {
   useEffect(
     () =>
       api.onMenu((cmd: MenuCommand) => {
+        // One dialog at a time. Saving still works, and a project opened from Finder is never ignored.
+        if (dialogOpen() && !['save', 'compile', 'open-pending'].includes(cmd)) return
         switch (cmd) {
           case 'compile': {
             // Do not hijack Cmd+Enter when typing a Git commit message.
@@ -1153,12 +1184,26 @@ export function Workspace({ initial, onLeave }: Props) {
             break
           case 'close-tab':
             if (activeRef.current) void closeTabs([activeRef.current])
+            else void leave('home')
             break
           case 'quick-open':
             setQuickOpen(true)
             break
           case 'toggle-sidebar':
             setSidebarVisible((v) => !v)
+            break
+          case 'mode-code':
+            setEditorMode('code')
+            break
+          case 'mode-visual':
+            setEditorMode('visual')
+            break
+          case 'find':
+            // The PDF and the editor handle ⌘F themselves, so this is the menu, or another field.
+            if (document.activeElement?.closest('.pdf-pane')) {
+              setShowLogs(false)
+              setPdfSearchSeq((n) => n + 1)
+            } else if (activeRef.current && manager.has(activeRef.current)) openSearchPanel(manager.view)
             break
           case 'toggle-visual':
             setEditorMode(getPrefs().editorMode === 'visual' ? 'code' : 'visual')
@@ -1271,7 +1316,8 @@ export function Workspace({ initial, onLeave }: Props) {
 
   const dragSidebar = useCallback((x: number) => {
     const left = bodyRef.current?.getBoundingClientRect().left ?? 0
-    setSidebarW(Math.min(520, Math.max(170, x - left)))
+    const room = (bodyRef.current?.clientWidth ?? 0) - 2 * (MIN_PANE + SPLITTER_W)
+    setSidebarW(Math.max(MIN_SIDEBAR, Math.min(MAX_SIDEBAR, room, x - left)))
   }, [])
 
   const dragEditor = useCallback(
@@ -1280,7 +1326,7 @@ export function Workspace({ initial, onLeave }: Props) {
       if (!rect) return
       const offset = sidebarVisible ? sidebarW + SPLITTER_W : 0
       const avail = rect.width - offset - SPLITTER_W
-      setEditorFrac(Math.min(0.85, Math.max(0.15, (x - rect.left - offset) / avail)))
+      setEditorFrac(clampEditorShare((x - rect.left - offset) / avail, avail))
     },
     [sidebarVisible, sidebarW]
   )
@@ -1313,9 +1359,9 @@ export function Workspace({ initial, onLeave }: Props) {
     </button>
   )
 
-  const gridTemplateColumns = sidebarVisible
-    ? `${sidebarW}px ${SPLITTER_W}px ${editorFrac}fr ${SPLITTER_W}px ${1 - editorFrac}fr`
-    : `${editorFrac}fr ${SPLITTER_W}px ${1 - editorFrac}fr`
+  // The minimums keep both panes usable when the window shrinks after they were dragged.
+  const panes = `minmax(${MIN_PANE}px, ${editorFrac}fr) ${SPLITTER_W}px minmax(${MIN_PANE}px, ${1 - editorFrac}fr)`
+  const gridTemplateColumns = sidebarVisible ? `minmax(${MIN_SIDEBAR}px, ${sidebarW}px) ${SPLITTER_W}px ${panes}` : panes
 
   return (
     <div className="workspace">
@@ -1324,7 +1370,7 @@ export function Workspace({ initial, onLeave }: Props) {
           <button className="titlebar-btn" title="All projects" onClick={() => void leave('home')}>
             <HomeIcon size={16} />
           </button>
-          <button className={`titlebar-btn${sidebarVisible ? ' active' : ''}`} title="Toggle sidebar (⌘\)" onClick={() => setSidebarVisible((v) => !v)}>
+          <button className={`titlebar-btn${sidebarVisible ? ' active' : ''}`} title={`${sidebarVisible ? 'Hide' : 'Show'} the sidebar (⌃⌘S)`} aria-pressed={sidebarVisible} onClick={() => setSidebarVisible((v) => !v)}>
             <SidebarIcon size={16} />
           </button>
           <button className="titlebar-btn" title="Settings (⌘,)" onClick={() => setSettingsOpen(true)}>
@@ -1334,10 +1380,10 @@ export function Workspace({ initial, onLeave }: Props) {
             <TextIcon size={16} />
           </button>
         </div>
-        <div className="titlebar-title" onClick={() => setQuickOpen(true)} title="Quick Open (⌘P)" style={{ cursor: 'pointer' }}>
+        <button className="titlebar-title" onClick={() => setQuickOpen(true)} title="Go to a file or section (⌘P)">
           <LeafIcon size={15} />
           <span>{info.name}</span>
-        </div>
+        </button>
         <div className="titlebar-right">
           <span className="titlebar-meta">
             {result?.mainFile ?? info.settings.mainFile} ·{' '}
@@ -1374,11 +1420,11 @@ export function Workspace({ initial, onLeave }: Props) {
       <div className="workspace-body" ref={bodyRef} style={{ gridTemplateColumns }}>
         {sidebarVisible && (
           <>
-            <aside className="sidebar">
+            <aside className="app-sidebar">
               <nav className="sidebar-tabs">
                 {sidebarButton('files', FilesIcon, 'Files and outline')}
-                {sidebarButton('search', SearchIcon, 'Search project (⇧⌘F)')}
-                {sidebarButton('git', GitIcon, 'Source control (⇧⌘G)')}
+                {sidebarButton('search', SearchIcon, 'Find in all files (⇧⌘F)')}
+                {sidebarButton('git', GitIcon, 'Versions (⇧⌘G)')}
               </nav>
               <div className="sidebar-content" style={{ display: sidebarTab === 'files' ? 'flex' : 'none' }}>
                 <FileTree
@@ -1391,6 +1437,8 @@ export function Workspace({ initial, onLeave }: Props) {
                   onNewFile={newFile}
                   onNewFolder={newFolder}
                   onUpload={(d) => void upload(d)}
+                  onRename={rename}
+                  onDelete={remove}
                   onMove={(from, toDir) => void movePath(from, joinPath(toDir, from.split('/').pop()!)).catch(showError)}
                   onDropExternal={(d, files) => void dropExternal(d, files)}
                 />
@@ -1429,7 +1477,7 @@ export function Workspace({ initial, onLeave }: Props) {
                         title: 'Replace all',
                         message: (
                           <p>
-                            Replace {count} match{count === 1 ? '' : 'es'} in {files} file{files === 1 ? '' : 's'}? Use git or Undo in each file to revert.
+                            Replace {count} match{count === 1 ? '' : 'es'} in {files} file{files === 1 ? '' : 's'}? To go back, use Undo in each file.
                           </p>
                         ),
                         confirmLabel: 'Replace all',
@@ -1448,14 +1496,15 @@ export function Workspace({ initial, onLeave }: Props) {
                     onNotify={notify}
                     onConfirmDiscard={(path, run) =>
                       setConfirm({
-                        title: 'Discard changes',
+                        title: 'Undo all changes in this file?',
                         message: (
                           <p>
-                            Discard all uncommitted changes in <b>{path}</b>? Untracked files are moved to Trash; tracked edits are reverted to HEAD.
+                            <b>{path}</b> goes back to the last saved version. A file that is not in any version yet is moved to the Trash.
                           </p>
                         ),
-                        confirmLabel: 'Discard',
+                        confirmLabel: 'Undo changes',
                         danger: true,
+                        focusCancel: true,
                         onConfirm: run
                       })
                     }
@@ -1485,6 +1534,9 @@ export function Workspace({ initial, onLeave }: Props) {
           onTabContextMenu={tabContextMenu}
           onResolveConflict={(p, action) => void resolveConflict(p, action)}
           onReveal={(p) => void api.revealInFinder(p)}
+          empty={info.texFiles.length === 0}
+          onUseTemplate={() => setPickTemplate(true)}
+          onCreateMain={() => void startFrom('article')}
           toolbar={
             <EditorToolbar
               manager={manager}
@@ -1536,7 +1588,6 @@ export function Workspace({ initial, onLeave }: Props) {
       />
 
       {prompt && <PromptDialog req={prompt} onClose={() => setPrompt(null)} />}
-      {confirm && <ConfirmDialog req={confirm} onClose={() => setConfirm(null)} />}
       {menu && <ContextMenu req={menu} onClose={() => setMenu(null)} />}
       {quickOpen && (
         <QuickOpen
@@ -1551,9 +1602,27 @@ export function Workspace({ initial, onLeave }: Props) {
       )}
       {wordCountOpen && <WordCountDialog onClose={() => setWordCountOpen(false)} />}
       {diffPath && <DiffDialog path={diffPath} onClose={() => setDiffPath(null)} />}
+      {pickTemplate && (
+        <TemplateDialog
+          title="Start from a template"
+          confirmLabel="Use this template"
+          onClose={() => setPickTemplate(false)}
+          onPick={(id) => {
+            setPickTemplate(false)
+            void startFrom(id)
+          }}
+        />
+      )}
+      {/* Last, so a question about unsaved work is always on top. */}
+      {confirm && <ConfirmDialog req={confirm} onClose={() => setConfirm(null)} />}
       {toast && (
         <div className="toast" role="alert" onClick={() => setToast(null)}>
-          {toast}
+          {toast.message}
+          {toast.action && (
+            <button className="toast-action" onClick={toast.action.run}>
+              {toast.action.label}
+            </button>
+          )}
         </div>
       )}
     </div>

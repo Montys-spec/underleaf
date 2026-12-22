@@ -1,8 +1,11 @@
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { buildSummary } from '@shared/buildStatus'
 import { countProseWords } from '@shared/spellScan'
 import type { CompileResult, Compiler, LspStatus, ResolvedCompiler } from '@shared/types'
 import { LATEX_EXT, type EditorManager } from '../editor/manager'
 import { usePrefs } from '../prefs'
+import { languageName, namedLanguages } from './Dialogs'
+import { usePopover } from './focus'
 import { CheckIcon } from './icons'
 
 interface Props {
@@ -28,21 +31,17 @@ const RESOLVED_LABEL: Record<ResolvedCompiler, string> = {
 }
 
 const QUICK_LANGS: { code: string; label: string }[] = [
-  { code: 'auto', label: 'Auto (detect)' },
+  { code: 'auto', label: 'Detect automatically' },
   { code: 'en', label: 'English (US)' },
   { code: 'en_GB', label: 'English (UK)' },
   { code: 'de', label: 'Deutsch' }
 ]
 
-const displayNames = new Intl.DisplayNames(['en'], { type: 'language' })
-function langLabel(code: string): string {
-  const preset = QUICK_LANGS.find((q) => q.code === code)
-  if (preset) return preset.label
-  try {
-    return displayNames.of(code.replace('_', '-')) ?? code
-  } catch {
-    return code
-  }
+const SUMMARY_CLASS: Partial<Record<ReturnType<typeof buildSummary>['kind'], string>> = {
+  errors: 'status-err',
+  failed: 'status-err',
+  'no-tex': 'status-err',
+  warnings: 'status-warn'
 }
 
 export const StatusBar = memo(function StatusBar({
@@ -66,6 +65,7 @@ export const StatusBar = memo(function StatusBar({
   const [spellMenuOpen, setSpellMenuOpen] = useState(false)
   const [installedLangs, setInstalledLangs] = useState<string[]>([])
   const spellMenuRef = useRef<HTMLDivElement>(null)
+  usePopover(spellMenuOpen, spellMenuRef, () => setSpellMenuOpen(false))
 
   const isTex = !!cursor.path && LATEX_EXT.test(cursor.path)
 
@@ -90,24 +90,12 @@ export const StatusBar = memo(function StatusBar({
     if (!installedLangs.length) {
       window.underleaf
         .spellLanguages()
-        .then((ls) => setInstalledLangs([...ls].sort((a, b) => langLabel(a).localeCompare(langLabel(b)))), () => {})
-    }
-    const close = (e: MouseEvent) => {
-      if (!spellMenuRef.current?.contains(e.target as Node)) setSpellMenuOpen(false)
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSpellMenuOpen(false)
-    }
-    window.addEventListener('mousedown', close)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('mousedown', close)
-      window.removeEventListener('keydown', onKey)
+        .then((ls) => setInstalledLangs(namedLanguages(ls)), () => {})
     }
   }, [spellMenuOpen, installedLangs.length])
 
-  const errors = result?.entries.filter((e) => e.level === 'error').length ?? 0
-  const warnings = result?.entries.filter((e) => e.level === 'warning').length ?? 0
+  const summary = result && buildSummary(result)
+  const spellCode = prefs.spellLanguage === 'auto' ? spellLang : prefs.spellLanguage
 
   const engineDisplay =
     compiler === 'auto'
@@ -122,14 +110,14 @@ export const StatusBar = memo(function StatusBar({
     <footer className="status-bar">
       <div className="status-group">
         {cursor.path && (
-          <span className="status-item" title="Cursor position">
-            Ln {cursor.line}, Col {cursor.col}
+          <span className="status-item" title="Where the cursor is">
+            Line {cursor.line}, column {cursor.col}
           </span>
         )}
         {isTex && (
-          <button className="status-item status-btn" onClick={onOpenWordCount} title="Click for full project word count (texcount)">
+          <button className="status-item status-btn" onClick={onOpenWordCount} title="Words in this file. Click to count the whole document (⇧⌘C)">
             {words.selection !== null
-              ? `${words.selection.toLocaleString()} / ${words.file.toLocaleString()} words`
+              ? `${words.selection.toLocaleString()} of ${words.file.toLocaleString()} words`
               : `${words.file.toLocaleString()} words`}
           </button>
         )}
@@ -141,12 +129,14 @@ export const StatusBar = memo(function StatusBar({
             <button
               className="status-item status-btn"
               onClick={() => setSpellMenuOpen((v) => !v)}
-              title="Click to switch spelling language"
+              title="Spelling language"
+              aria-haspopup="menu"
+              aria-expanded={spellMenuOpen}
             >
-              Spell: {prefs.spellLanguage === 'auto' ? (spellLang ?? 'auto') : prefs.spellLanguage}
+              Spelling: {spellCode ? languageName(spellCode) : 'automatic'}
             </button>
             {spellMenuOpen && (
-              <div className="status-popover">
+              <div className="status-popover" role="menu">
                 <div className="menu-label">Spelling language</div>
                 {QUICK_LANGS.map((q) => (
                   <button
@@ -172,37 +162,32 @@ export const StatusBar = memo(function StatusBar({
                     }}
                   >
                     <span className="menu-check">{prefs.spellLanguage === code && <CheckIcon size={13} />}</span>
-                    {langLabel(code)}
+                    {languageName(code)}
                   </button>
                 ))}
               </div>
             )}
           </div>
         )}
-        <button className="status-item status-btn" onClick={onOpenSettings} title={lspStatus.available ? `texlab ${lspStatus.version ?? ''}` : lspStatus.error}>
+        <button className="status-item status-btn" onClick={onOpenSettings} title={lspStatus.available ? `Suggestions and explanations while you type (texlab ${lspStatus.version ?? ''})` : lspStatus.error}>
           <span className={`status-dot ${lspStatus.available ? 'ok' : 'off'}`} />
-          texlab
+          Smart help {lspStatus.available ? 'on' : 'off'}
         </button>
         <button className="status-item status-btn" onClick={onOpenSettings} title="Build settings">
           {engineDisplay}
           {draftMode && <span className="status-pill">Draft</span>}
           {shellEscape && <span className="status-pill warn">shell-escape</span>}
         </button>
-        <button className="status-item status-btn" onClick={onToggleLogs} title="Toggle build logs (⌘L)">
+        <button className="status-item status-btn" onClick={onToggleLogs} title="Messages from LaTeX (⌘L)">
           {compiling ? (
             compileStage ?? 'Compiling…'
-          ) : result ? (
-            result.status === 'cancelled' ? (
-              'Stopped'
-            ) : (
-              <>
-                {errors > 0 ? <span className="status-err">{errors} err</span> : warnings > 0 ? <span className="status-warn">{warnings} warn</span> : 'OK'}
-                {' · '}
-                {(result.durationMs / 1000).toFixed(1)}s
-              </>
-            )
+          ) : summary ? (
+            <>
+              <span className={SUMMARY_CLASS[summary.kind]}>{summary.label}</span>
+              {summary.kind !== 'stopped' && summary.kind !== 'no-tex' && ` · ${(result.durationMs / 1000).toFixed(1)} s`}
+            </>
           ) : (
-            'Idle'
+            'Not compiled yet'
           )}
         </button>
       </div>
