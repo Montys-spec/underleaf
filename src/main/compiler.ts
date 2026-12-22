@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { latexmkEntries, parseLatexLog } from '../shared/logParser.ts'
+import { locateLogEntries } from '../shared/logLocate.ts'
+import { latexmkEntries, parseLatexLog, type ParsedLogEntry } from '../shared/logParser.ts'
 import { compileHints, extractPreambleInfo } from '../shared/texScan.ts'
-import type { BuildScript, CompileResult, CompileStageEvent, ProjectSettings, ResolvedCompiler } from '../shared/types.ts'
+import type { BuildScript, CompileResult, CompileStageEvent, FileNode, LogEntry, ProjectSettings, ResolvedCompiler } from '../shared/types.ts'
 import { atomicCopyFile, mapLimit, META_DIR, type Project } from './project.ts'
 import { readTextFile } from './textFile.ts'
 import { TOOL_ENV } from './tools.ts'
@@ -67,6 +69,26 @@ export function parseRecorder(fls: string, root: string): string[] {
     if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.startsWith(`${META_DIR}/`)) files.add(rel)
   }
   return [...files]
+}
+
+/** Fills in the file and line of entries that the log only describes. */
+async function locate(project: Project, entries: ParsedLogEntry[]): Promise<LogEntry[]> {
+  const files: string[] = []
+  // Listing a large project takes a moment and is rarely needed.
+  if (entries.some((e) => e.search)) {
+    const add = (nodes: FileNode[]) => {
+      for (const n of nodes) {
+        if (n.type === 'file') files.push(n.path)
+        else add(n.children ?? [])
+      }
+    }
+    add(await project.readTree().catch(() => []))
+  }
+  return locateLogEntries(entries, {
+    files,
+    readFile: (file) => readTextFile(project.resolve(file)),
+    md5: (text) => createHash('md5').update(text).digest('hex')
+  })
 }
 
 /** Says why a build failed when TeX itself reported no error. */
@@ -227,11 +249,14 @@ export class CompileRunner {
 
     if (truncated) output = '[output truncated to last 4 MB]\n' + output
 
-    const rawLog = await fs.readFile(logPath, 'utf8').catch(() => '')
+    // Without LaTeX, any log on disk is from an earlier build.
+    const rawLog = missingTex ? '' : await fs.readFile(logPath, 'utf8').catch(() => '')
     const parseOpts = { root: project.root, mainDir: project.relative(path.dirname(mainAbs)) }
-    const entries = parseLatexLog(rawLog, parseOpts)
-    // A draft stops after one pass on purpose, which latexmk reports as a failure.
-    if (!draft) entries.push(...latexmkEntries(output, parseOpts))
+    const entries = await locate(project, [
+      ...parseLatexLog(rawLog, parseOpts),
+      // A draft stops after one pass on purpose, which latexmk reports as a failure.
+      ...(draft ? [] : latexmkEntries(output, parseOpts))
+    ])
     const cancelled = isCancelled()
     const preview = previewPdfPath(outDir, mainFile)
     const exists = (file: string) => fs.access(file).then(() => true, () => false)

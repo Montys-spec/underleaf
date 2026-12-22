@@ -86,6 +86,9 @@ test('a fatal error keeps the last good PDF, and failures always say something',
     const broken = await build()
     assert.deepEqual([broken.status, broken.hasPdf, broken.pdfOutdated], ['failure', false, true])
     assert.deepEqual(await fs.readFile(preview), bytes)
+    const cause = broken.entries.find((e) => e.level === 'error')
+    assert.deepEqual([cause?.file, cause?.line], ['main.tex', 1])
+    assert.ok(cause?.hint)
 
     await write(doc(''))
     const empty = await build()
