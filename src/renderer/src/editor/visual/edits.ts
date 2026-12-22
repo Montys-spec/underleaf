@@ -93,7 +93,8 @@ export function selectionInPreamble(state: EditorState, parse: VisualDoc): boole
   return state.selection.ranges.some((r) => r.to > 0 && (closed ? r.from <= to : r.from < to))
 }
 
-function merge(spans: Span[]): Span[] {
+/** Sorts spans and joins those that touch. */
+export function mergeSpans(spans: Span[]): Span[] {
   const out: Span[] = []
   for (const s of [...spans].sort((a, b) => a.from - b.from)) {
     const last = out[out.length - 1]
@@ -168,12 +169,18 @@ export function cleanDeletion(state: EditorState, parse: VisualDoc, from: number
   }
   if (parse.preamble && from < parse.preamble.to && to > parse.preamble.to) {
     const begin = { from: text(0, parse.preamble.to).lastIndexOf('\\begin'), to: parse.preamble.to }
-    if (from > begin.from) spans = subtract(spans, begin)
+    if (from >= begin.from) spans = subtract(spans, begin)
   }
+  const comments = parse.nodes.filter((n) => n.kind === 'comment' && n.from <= to && n.to >= from)
+  // Without its %, the rest of a comment would be printed. Deleting just the % is how to do that on purpose.
+  for (const n of comments) if (n.to > to && n.from < to && n.from >= from && to - from > 1) spans = subtract(spans, { from: n.from, to: n.from + 1 })
+  let out = mergeSpans([...spans, ...gone])
   // Without its line break, a comment would swallow the text that follows the deletion.
-  const comment = parse.nodes.find((n) => n.kind === 'comment' && n.from < from && n.to >= from && n.to < to)
-  if (comment && text(to, state.doc.lineAt(to).to).trim() !== '') spans = subtract(spans, { from: comment.to, to: comment.to + 1 })
-  return merge([...spans, ...gone])
+  for (const n of comments) {
+    const cut = out.find((s) => s.from > n.from && s.from <= n.to && s.to > n.to)
+    if (cut && text(cut.to, state.doc.lineAt(cut.to).to).trim() !== '') out = subtract(out, { from: n.to, to: n.to + 1 })
+  }
+  return out
 }
 
 /** An edit, "nothing happens" (the key is used up), or null to leave the key to the default command. */

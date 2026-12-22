@@ -2,7 +2,8 @@ import { deleteCharBackward, deleteCharForward, deleteGroupBackward, deleteGroup
 import { EditorSelection, EditorState, type Extension, Prec, type Range, RangeSet, StateEffect, StateField, type Text, type Transaction, type TransactionSpec } from '@codemirror/state'
 import { type Command, Decoration, type DecorationSet, EditorView, type KeyBinding, keymap, type WidgetType } from '@codemirror/view'
 import { type Align, cssLength, parseVisual, roman, type VisualDoc, type VNode } from '@shared/visualParse'
-import { bodyStart, cleanDeletion, type DeleteUnit, foldEnd, planDelete, planEnter, quietStart, selectionInPreamble } from './edits'
+import { firstFrom, nodesNear, regionAround, shiftParse, type Span } from './incremental'
+import { bodyStart, cleanDeletion, type DeleteUnit, foldEnd, planDelete, planEnter, quietStart, mergeSpans, selectionInPreamble } from './edits'
 import { escapeHtml, expand, macrosKeyFor, type RenderContext, renderInline, renderSnippet } from './render'
 import {
   BreakWidget,
@@ -120,33 +121,25 @@ function touchedSignature(state: EditorState, parse: VisualDoc, preambleOpen: bo
   if (parse.preamble) {
     const inPreamble = selectionInPreamble(state, parse)
     sig += inPreamble ? 'P1:' : 'P0:'
-    if (!preambleOpen && !inPreamble) {
-      skipUntil = foldEnd(doc, parse.preamble.to)
-    }
-  }
-  const selLineRanges = sel.map((r) => ({
-    from: doc.lineAt(r.from).from,
-    to: doc.lineAt(r.to).to
-  }))
-  const nodes = parse.nodes
-  for (let i = 0; i < nodes.length; i++) {
-    const n = nodes[i]
-    if (n.from < skipUntil) continue
-    if (n.kind === 'begin' || n.kind === 'end' || n.kind === 'comment') {
-      if (selLineRanges.some((lr) => lr.from <= n.to && lr.to >= n.from)) {
-        sig += `${i},`
-      }
-    } else if (n.kind === 'layout' || n.kind === 'declare') {
-      if (selLineRanges.some((lr) => lr.from <= n.to && lr.to >= n.from)) sig += `${i}L,`
-      if (sel.some((r) => r.from <= n.to && r.to >= n.from)) sig += `${i}N,`
-    } else {
-      const { from, to } = touchRange(doc, n)
-      if (sel.some((r) => r.from <= to && r.to >= from)) sig += `${i},`
-    }
+    if (!preambleOpen && !inPreamble) skipUntil = foldEnd(doc, parse.preamble.to)
   }
   for (const r of sel) {
-    const line = doc.lineAt(r.head)
-    if (r.head < line.from + indentOf(line.text)) sig += `I${line.from}`
+    const first = doc.lineAt(r.from)
+    const last = doc.lineAt(r.to)
+    for (const i of nodesNear(parse, first.from, last.to)) {
+      const n = parse.nodes[i]
+      if (n.from < skipUntil) continue
+      // Markers count from anywhere on the line they start on.
+      const line = n.from >= first.from
+      if (n.kind === 'begin' || n.kind === 'end' || n.kind === 'comment') sig += line ? `${i},` : ''
+      else {
+        if (line && (n.kind === 'layout' || n.kind === 'declare')) sig += `${i}L,`
+        const { from, to } = touchRange(doc, n)
+        if (r.from <= to && r.to >= from) sig += `${i},`
+      }
+    }
+    const line = r.head === r.from ? first : last
+    if (r.head < line.from + indentOf(line.text)) sig += `I${line.number}`
   }
   return sig
 }
@@ -157,7 +150,8 @@ function build(
   ctx: RenderContext,
   preambleOpen: boolean,
   images: ImageSource,
-  onOpenInclude?: (target: string) => void
+  onOpenInclude?: (target: string) => void,
+  region?: Span
 ): Pick<VisualState, 'decorations' | 'fills' | 'atomic'> {
   const doc = state.doc
   const text = (from: number, to: number) => doc.sliceString(from, to)
@@ -201,7 +195,8 @@ function build(
 
   // The preamble collapses into one line until opened (or until the cursor goes into it).
   let skipUntil = 0
-  if (parse.preamble) {
+  if (region) skipUntil = region.from
+  else if (parse.preamble) {
     const { from, to } = parse.preamble
     const lastLine = doc.lineAt(to)
     if (!preambleOpen && !selectionInPreamble(state, parse)) {
@@ -215,10 +210,13 @@ function build(
   }
 
   const bodyFrom = skipUntil || (parse.preamble?.to ?? 0)
+  const bodyTo = region?.to ?? doc.length
+  const within = <T extends Span>(spans: T[]) => (region ? spans.slice(firstFrom(spans, bodyFrom), firstFrom(spans, bodyTo + 1)) : spans)
+  const nodes = within(parse.nodes)
 
   // Track pure decorative comment lines (`% ========`) so adjacent header comments render cleanly.
   const decorativeCommentLines = new Set<number>()
-  for (const node of parse.nodes) {
+  for (const node of nodes) {
     if (node.from < skipUntil || node.kind !== 'comment') continue
     const line = doc.lineAt(node.from)
     if (text(line.from, node.from).trim() === '' && isDecorativeComment(node.text)) {
@@ -228,7 +226,7 @@ function build(
 
   // Lines holding only spacing commands (\vspace{10pt}, \par, \centering) shrink to a small gap.
   const quiet = new Map<number, VNode[]>()
-  for (const node of parse.nodes) {
+  for (const node of nodes) {
     if (node.from < skipUntil || (node.kind !== 'layout' && node.kind !== 'declare' && node.kind !== 'comment')) continue
     const ln = doc.lineAt(node.from).number
     const arr = quiet.get(ln)
@@ -253,8 +251,6 @@ function build(
   const align = (from: number, to: number, value: Align) => {
     for (let l = Math.max(1, from); l <= Math.min(doc.lines, to); l++) aligned.set(l, value)
   }
-  const nodes = parse.nodes
-
   // Lines of a list item after its first one line up with its text.
   const items: { depth: number }[] = []
   let itemLine = 0
@@ -275,7 +271,7 @@ function build(
         markup(node.contentTo, node.to)
       } else if (node.kind === 'table' || node.kind === 'drawing' || (node.kind === 'math' && node.display)) {
         if (wholeLines(doc, node.from, node.to)) sourceBlock(node.from, node.to)
-      } else if (node.kind !== 'float' && node.kind !== 'math' && node.kind !== 'comment') markup(node.from, node.to)
+      } else if (node.kind !== 'float' && node.kind !== 'math' && node.kind !== 'comment' && node.kind !== 'begin' && node.kind !== 'end') markup(node.from, node.to)
     }
 
     switch (node.kind) {
@@ -504,7 +500,7 @@ function build(
           }
         }
         if (onLine) {
-          if (!isTouched) markup(node.from, node.to)
+          markup(node.from, node.to)
           break
         }
         const alone = wholeLines(doc, node.from, node.to)
@@ -596,10 +592,10 @@ function build(
     }
   }
 
-  for (const v of parse.verbatim) if (v.from >= bodyFrom) sourceBlock(v.from, v.to)
-  for (const u of parse.unknown) if (u.from >= bodyFrom) markup(u.from, u.to)
+  for (const v of within(parse.verbatim)) if (v.from >= bodyFrom) sourceBlock(v.from, v.to)
+  for (const u of within(parse.unknown)) if (u.from >= bodyFrom) markup(u.from, u.to)
   // LaTeX ignores indentation, so the page does too, unless the cursor is in it.
-  for (const s of parse.indents) {
+  for (const s of within(parse.indents)) {
     if (s.from < bodyFrom || sel.some((r) => r.head >= s.from && r.head < s.to)) continue
     if (sourceLines.size && sourceLines.has(doc.lineAt(s.from).number)) continue
     replace(s.from, s.to)
@@ -634,6 +630,52 @@ function contextFor(parse: VisualDoc): RenderContext {
   return { macros, commands, colors, locale, key: contextKey(macrosKeyFor(macros) + JSON.stringify([commands, colors, locale])) }
 }
 
+/** Carries the drawing over an edit, unless the edit is at the edge of something drawn. */
+function moveDrawing(value: VisualState, tr: Transaction): Pick<VisualState, 'decorations' | 'fills' | 'atomic'> | null {
+  let clear = true
+  tr.changes.iterChangedRanges((from, to) => {
+    for (const set of [value.decorations, value.fills]) {
+      set.between(from, to, (a, b, deco) => {
+        // Lines and marks around the edit grow with it; anything else has to be drawn again.
+        if (a === b ? a === from && !deco.spec.class : deco.spec.widget || deco === hidden || a >= from || b <= to) clear = false
+      })
+    }
+  })
+  return clear ? { decorations: value.decorations.map(tr.changes), fills: value.fills.map(tr.changes), atomic: value.atomic.map(tr.changes) } : null
+}
+
+/** Draws only the lines around the old and the new cursor again. */
+function redrawAround(value: VisualState, tr: Transaction, touchedSig: string): VisualState | null {
+  const { parse, ctx, preambleOpen } = value
+  const { doc } = tr.state
+  const start = parse.preamble ? doc.lineAt(parse.preamble.to).to + 1 : 0
+  if (parse.preamble && foldEnd(doc, parse.preamble.to) !== start - 1) return null
+  if (touchedSig.slice(0, 3) !== value.touchedSig.slice(0, 3) && parse.preamble) return null
+  const regions: Span[] = []
+  for (const { from, to } of [...tr.startState.selection.ranges, ...tr.state.selection.ranges]) {
+    if (to < start) continue
+    const region = regionAround(doc, parse, Math.max(from, start), to)
+    if (region.from < start) return null
+    regions.push(region)
+  }
+  let { decorations, fills, atomic } = value
+  for (const { from, to } of mergeSpans(regions)) {
+    if (to - from > doc.length / 2) return null
+    const drawn = build(tr.state, parse, ctx, preambleOpen, imageSource, openIncludeHandler, { from, to })
+    const swap = (old: DecorationSet, add: DecorationSet) => old.update({ filterFrom: from, filterTo: to, filter: (a, b) => a < from || b > to, add: rangesOf(add) })
+    decorations = swap(decorations, drawn.decorations)
+    fills = swap(fills, drawn.fills)
+    atomic = swap(atomic, drawn.atomic)
+  }
+  return { parse, ctx, preambleOpen, touchedSig, decorations, fills, atomic }
+}
+
+function rangesOf(set: DecorationSet): Range<Decoration>[] {
+  const out: Range<Decoration>[] = []
+  for (const it = set.iter(); it.value; it.next()) out.push(it.value.range(it.from, it.to))
+  return out
+}
+
 const visualField = StateField.define<VisualState>({
   create(state) {
     const parse = parseVisual(state.doc.toString())
@@ -646,13 +688,23 @@ const visualField = StateField.define<VisualState>({
     const toggled = tr.effects.find((e) => e.is(togglePreamble))
     const macrosRefreshed = tr.effects.some((e) => e.is(refreshVisualMacros))
     if (toggled) preambleOpen = toggled.value
+    const shifted = tr.docChanged && !toggled && !macrosRefreshed ? shiftParse(parse, tr.startState.doc, tr.changes) : null
+    if (shifted) {
+      const nextSig = touchedSignature(tr.state, shifted, preambleOpen)
+      const drawn = nextSig === value.touchedSig ? moveDrawing(value, tr) : null
+      if (drawn) return { ...value, ...drawn, parse: shifted }
+    }
     if (tr.docChanged) {
-      parse = parseVisual(tr.state.doc.toString())
-      ctx = contextFor(parse)
+      parse = shifted ?? parseVisual(tr.state.doc.toString())
+      if (!shifted) ctx = contextFor(parse)
     } else if (macrosRefreshed) ctx = contextFor(parse)
     if (!tr.docChanged && !tr.selection && !toggled && !macrosRefreshed) return value
     const nextSig = touchedSignature(tr.state, parse, preambleOpen)
     if (!tr.docChanged && !toggled && !macrosRefreshed && nextSig === value.touchedSig) return value
+    if (!tr.docChanged && !toggled && !macrosRefreshed) {
+      const drawn = redrawAround(value, tr, nextSig)
+      if (drawn) return drawn
+    }
     return {
       parse,
       ctx,

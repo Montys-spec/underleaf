@@ -47,8 +47,10 @@ See \\cite{x} and \\verb|a{b|, ok.
 function random(seed: number): (below: number) => number {
   let s = seed
   return (below) => {
-    s = (s * 1103515245 + 12345) & 0x7fffffff
-    return Math.floor((s / 0x7fffffff) * below) % Math.max(1, below)
+    s = (s + 0x6d2b79f5) | 0
+    let t = Math.imul(s ^ (s >>> 15), s | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) % Math.max(1, below)
   }
 }
 

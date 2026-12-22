@@ -110,6 +110,8 @@ export interface VisualDoc {
   verbatim: { from: number; to: number }[]
   /** Commands that are not recognised, and so stay in view as source. */
   unknown: { from: number; to: number }[]
+  /** Body text that is copied elsewhere: \title{...} after \begin{document}. */
+  copied: { from: number; to: number }[]
   /** White space at the start of body lines, which LaTeX ignores. */
   indents: { from: number; to: number }[]
 }
@@ -821,7 +823,7 @@ function listMarker(kind: ListKind, options: string | undefined, n: number): str
 }
 
 export function parseVisual(text: string): VisualDoc {
-  const doc: VisualDoc = { nodes: [], preamble: null, commands: {}, colors: {}, macros: {}, graphicsPaths: [], verbatim: [], unknown: [], indents: [], sectionRule: false, locale: 'en-US' }
+  const doc: VisualDoc = { nodes: [], preamble: null, commands: {}, colors: {}, macros: {}, graphicsPaths: [], verbatim: [], unknown: [], copied: [], indents: [], sectionRule: false, locale: 'en-US' }
   const nodes = doc.nodes
   const n = text.length
 
@@ -866,8 +868,14 @@ export function parseVisual(text: string): VisualDoc {
   }
   const option = (a: Args): string | undefined => a.options[0] && text.slice(a.options[0].from, a.options[0].to).trim()
 
+  // Every character that can start something; the text between them is skipped at once.
+  const special = /[\\{}[$%~\-`']/g
   let i = start
   while (i < n) {
+    special.lastIndex = i
+    const found = special.exec(text)
+    if (!found) break
+    i = found.index
     const c = text[i]
 
     if (c === '%') {
@@ -1085,7 +1093,10 @@ export function parseVisual(text: string): VisualDoc {
       } else if (base === 'title' || base === 'author' || base === 'date') {
         // Title data may also be set after \begin{document}.
         const a = readArgs(text, after, 1, 1)
-        if (a) doc[base] = text.slice(a.args[0].from, a.args[0].to).trim()
+        if (a) {
+          doc[base] = text.slice(a.args[0].from, a.args[0].to).trim()
+          doc.copied.push(a.args[0])
+        }
       } else if (base === 'item' && lists.length) {
         const list = lists[lists.length - 1]
         list.count++

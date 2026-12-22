@@ -1954,11 +1954,6 @@ code {
   padding: 0 2.5em !important;
   font-size: 0.95em;
 }
-.cm-v-env-source {
-  color: var(--text-muted);
-  font-family: var(--mono);
-  font-size: 0.82em;
-}
 .cm-v-titlepage-edge {
   display: flex;
   align-items: center;

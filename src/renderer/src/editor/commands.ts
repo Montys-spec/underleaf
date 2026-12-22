@@ -104,6 +104,7 @@ function planFormat(state: EditorState, parse: VisualDoc, cmd: string, range: Sp
 
   // Take in commands, symbols and unknown groups that the selection cuts in half.
   let { from, to } = range
+  if (parse.preamble && from < parse.preamble.to && to > slice(0, parse.preamble.to).lastIndexOf('\\begin')) from = Math.min(parse.preamble.to, to)
   const trim = (s: Span): Span => {
     let { from: a, to: b } = s
     for (let again = true; again; ) {
@@ -491,11 +492,16 @@ function bodyPosition(state: EditorState, parse: VisualDoc, pos: number): number
 function outsideMarkup(state: EditorState, parse: VisualDoc, pos: number): number {
   let out = parse.unknown.find((n) => n.from < pos && n.to > pos)?.to ?? pos
   for (const n of parse.nodes) {
-    if (n.from >= out || n.to <= out || n.kind === 'float' || n.kind === 'math' || n.kind === 'comment') continue
+    if (n.from >= out || n.to <= out || n.kind === 'float' || n.kind === 'comment') continue
+    if (n.kind === 'math') {
+      out = n.to
+      continue
+    }
     if (n.kind === 'table') {
       const source = state.sliceDoc(n.from, n.to)
       const head = /^\\begin\s*\{[^}]*\}(?:\s*\[[^\]]*\]|\s*\{(?:[^{}]|\{[^{}]*\})*\})*/.exec(source)?.[0].length ?? 0
       if (out < n.from + head || out > n.from + source.lastIndexOf('\\end')) out = n.to
+      else for (const m of source.matchAll(/\\(?:[A-Za-z@]+\*?|[\s\S])/g)) if (n.from + m.index < out && n.from + m.index + m[0].length > out) out = n.from + m.index + m[0].length
       continue
     }
     const w = wrapperOf(n, (a, b) => state.sliceDoc(a, b))
