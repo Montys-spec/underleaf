@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { MACTEX_URL } from '../shared/buildStatus.ts'
 import { extractPreambleInfo, findLabels, findStructureEvents, parseBibEntries } from '../shared/texScan.ts'
 import type {
   FileNode,
@@ -12,7 +13,7 @@ import type {
 } from '../shared/types.ts'
 import { mapLimit, type Project } from './project.ts'
 import { normalizeEol, readTextFile } from './textFile.ts'
-import { runTool } from './tools.ts'
+import { findExecutable, runTool } from './tools.ts'
 
 const TEXT_EXT = /\.(tex|bib|sty|cls|txt|md|bst|bbx|cbx|ltx|dtx|ins|cfg|def|tikz)$/i
 const MAX_SEARCH_RESULTS = 2000
@@ -48,10 +49,13 @@ export function expandReplacement(replacement: string, fullMatch: string, groups
 }
 
 export async function wordCount(project: Project): Promise<WordCount> {
+  if (!findExecutable('texcount')) {
+    throw new Error(`Counting words needs LaTeX, which is not installed on this Mac. You can get MacTeX for free from ${MACTEX_URL}.`)
+  }
   const main = project.resolve(project.settings.mainFile)
   const { stdout, stderr, code } = await runTool('texcount', ['-inc', '-utf8', '-brief', main], { cwd: path.dirname(main) })
   if (code !== 0 && !stdout.trim()) {
-    throw new Error(stderr || 'texcount failed. It is part of MacTeX; make sure MacTeX is installed.')
+    throw new Error(stderr || 'The words could not be counted. Make sure MacTeX is completely installed.')
   }
   return parseTexcountOutput(stdout, project, path.dirname(main))
 }

@@ -241,6 +241,8 @@ export interface UnderleafApi {
   getInitialProject(): Promise<ProjectInfo | null>
   closeProject(): Promise<void>
   refreshProject(): Promise<ProjectInfo>
+  /** Adds a template's files to the open project, which must not have any LaTeX files yet. */
+  addTemplate(templateId: string): Promise<ProjectInfo>
 
   readFile(path: string): Promise<string>
   readBinary(path: string): Promise<Uint8Array>
@@ -261,6 +263,8 @@ export interface UnderleafApi {
   saveSettings(settings: ProjectSettings): Promise<ProjectSettings>
   /** Allows the open project to run its own build script or git commands. */
   trustProject(grant: TrustGrant): Promise<void>
+  /** Whether the LaTeX tools needed to make PDFs are installed. */
+  hasLatex(): Promise<boolean>
   /** Builds `activeFile` if it is a complete document (or names its root), else the main file. */
   compile(activeFile?: string, savePdf?: boolean): Promise<CompileResult>
   stopCompile(): Promise<void>
@@ -314,6 +318,8 @@ export interface UnderleafApi {
   /** Tells the app the page is handling the close, so it is not forced after a timeout. */
   holdClose(): void
   confirmClose(): void
+  /** Asks the window to close; open files are saved first. */
+  closeWindow(): void
 }
 
 export type MenuCommand =
@@ -342,3 +348,7 @@ export type MenuCommand =
   | 'prev-error'
   | 'pdf-search'
   | 'git'
+  | 'find'
+  | 'mode-code'
+  | 'mode-visual'
+  | 'shortcuts'

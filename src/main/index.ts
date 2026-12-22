@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, protocol, 
 import { promises as fs, existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { MACTEX_URL } from '@shared/buildStatus'
 import type { LspOptions, MenuCommand, ProjectInfo, ProjectSettings, RecentProject, SearchOptions, ThemePreference, TrustGrant } from '@shared/types'
 import { CompileRunner, previewPdfPath } from './compiler'
 import { gitCommit, gitDiff, gitDiscard, gitIgnorePattern, gitInit, gitPull, gitPush, gitStage, gitStatus, gitUnstage } from './git'
@@ -13,6 +14,7 @@ import { forwardSearch, inverseSearch } from './synctex'
 import { readTextFile } from './textFile'
 import { gitCommands, TrustStore } from './trust'
 import { getTemplate, listTemplates } from './templates'
+import { findExecutable } from './tools'
 
 // Register custom scheme for streaming compiled PDFs directly to pdf.js without cloning buffers over IPC.
 protocol.registerSchemesAsPrivileged([
@@ -142,6 +144,11 @@ function uniqueDestPath(p: Project, targetDir: string, filename: string): string
   throw new Error(`Too many files named "${filename}" in this folder.`)
 }
 
+/** A second shortcut for a command; macOS shows only one per menu item. */
+function alias(accelerator: string, command: MenuCommand): MenuItemConstructorOptions {
+  return { label: command, accelerator, visible: false, acceleratorWorksWhenHidden: true, click: () => sendMenu(command) }
+}
+
 function buildMenu(): void {
   const template: MenuItemConstructorOptions[] = [
     { role: 'appMenu' },
@@ -153,13 +160,13 @@ function buildMenu(): void {
         { role: 'recentDocuments', submenu: [{ role: 'clearRecentDocuments' }] },
         { type: 'separator' },
         { label: 'New File…', accelerator: 'CmdOrCtrl+N', click: () => sendMenu('new-file') },
-        { label: 'Quick Open…', accelerator: 'CmdOrCtrl+P', click: () => sendMenu('quick-open') },
-        { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => sendMenu('save') },
-        { label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: () => sendMenu('close-tab') },
+        { label: 'Go to File or Section…', accelerator: 'CmdOrCtrl+P', click: () => sendMenu('quick-open') },
+        { label: 'Save and Recompile', accelerator: 'CmdOrCtrl+S', click: () => sendMenu('save') },
+        { label: 'Close', accelerator: 'CmdOrCtrl+W', click: () => sendMenu('close-tab') },
         { type: 'separator' },
         { label: 'Export PDF…', accelerator: 'CmdOrCtrl+Shift+E', click: () => sendMenu('export-pdf') },
         { type: 'separator' },
-        { label: 'Project Settings…', accelerator: 'CmdOrCtrl+,', click: () => sendMenu('settings') },
+        { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => sendMenu('settings') },
         { label: 'Close Project', accelerator: 'CmdOrCtrl+Shift+W', click: () => sendMenu('close-project') }
       ]
     },
@@ -172,19 +179,26 @@ function buildMenu(): void {
         { role: 'cut' },
         { role: 'copy' },
         { role: 'paste' },
+        { role: 'pasteAndMatchStyle' },
         { role: 'selectAll' },
         { type: 'separator' },
-        { label: 'Find in Project', accelerator: 'CmdOrCtrl+Shift+F', click: () => sendMenu('search') }
+        // The editor, the PDF and dialogs handle ⌘F themselves; this one is for everywhere else.
+        { label: 'Find…', accelerator: 'CmdOrCtrl+F', click: () => sendMenu('find') },
+        { label: 'Find in Project…', accelerator: 'CmdOrCtrl+Shift+F', click: () => sendMenu('search') }
       ]
     },
     {
       label: 'View',
       submenu: [
-        { label: 'Toggle Sidebar', accelerator: 'CmdOrCtrl+\\', click: () => sendMenu('toggle-sidebar') },
-        { label: 'Toggle Code / Visual Editor', accelerator: 'CmdOrCtrl+Shift+V', click: () => sendMenu('toggle-visual') },
-        { label: 'Toggle Logs', accelerator: 'CmdOrCtrl+L', click: () => sendMenu('toggle-logs') },
-        { label: 'Toggle Outline', accelerator: 'CmdOrCtrl+Shift+O', click: () => sendMenu('toggle-outline') },
-        { label: 'Source Control', accelerator: 'CmdOrCtrl+Shift+G', click: () => sendMenu('git') },
+        { label: 'Code Editor', accelerator: 'CmdOrCtrl+Alt+1', click: () => sendMenu('mode-code') },
+        { label: 'Visual Editor', accelerator: 'CmdOrCtrl+Alt+2', click: () => sendMenu('mode-visual') },
+        { label: 'Switch Between Code and Visual', accelerator: 'CmdOrCtrl+Shift+V', click: () => sendMenu('toggle-visual') },
+        { type: 'separator' },
+        { label: 'Show or Hide Sidebar', accelerator: 'Ctrl+Cmd+S', click: () => sendMenu('toggle-sidebar') },
+        alias('CmdOrCtrl+\\', 'toggle-sidebar'),
+        { label: 'Show or Hide Build Messages', accelerator: 'CmdOrCtrl+L', click: () => sendMenu('toggle-logs') },
+        { label: 'Show or Hide Outline', accelerator: 'CmdOrCtrl+Shift+O', click: () => sendMenu('toggle-outline') },
+        { label: 'Versions (Git)', accelerator: 'CmdOrCtrl+Shift+G', click: () => sendMenu('git') },
         { type: 'separator' },
         { label: 'Next Error', accelerator: 'F8', click: () => sendMenu('next-error') },
         { label: 'Previous Error', accelerator: 'Shift+F8', click: () => sendMenu('prev-error') },
@@ -196,7 +210,7 @@ function buildMenu(): void {
         { label: 'Zoom PDF Out', accelerator: 'CmdOrCtrl+-', click: () => sendMenu('zoom-out') },
         { label: 'Fit PDF to Width', accelerator: 'CmdOrCtrl+0', click: () => sendMenu('zoom-fit') },
         { type: 'separator' },
-        ...(app.isPackaged ? [] : ([{ role: 'reload' }, { role: 'toggleDevTools' }] as MenuItemConstructorOptions[])),
+        ...(app.isPackaged ? [] : ([{ role: 'reload', accelerator: 'CmdOrCtrl+Alt+R' }, { role: 'toggleDevTools' }] as MenuItemConstructorOptions[])),
         { role: 'togglefullscreen' }
       ]
     },
@@ -204,6 +218,7 @@ function buildMenu(): void {
       label: 'Build',
       submenu: [
         { label: 'Recompile', accelerator: 'CmdOrCtrl+Enter', click: () => sendMenu('compile') },
+        alias('CmdOrCtrl+R', 'compile'),
         { type: 'separator' },
         { label: 'Word Count', accelerator: 'CmdOrCtrl+Shift+C', click: () => sendMenu('word-count') }
       ]
@@ -211,6 +226,15 @@ function buildMenu(): void {
     {
       label: 'Window',
       submenu: [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'front' }]
+    },
+    {
+      role: 'help',
+      submenu: [
+        { label: 'Keyboard Shortcuts', click: () => sendMenu('shortcuts') },
+        { type: 'separator' },
+        { label: 'Get MacTeX', click: () => void shell.openExternal(MACTEX_URL) },
+        { label: 'Underleaf on GitHub', click: () => void shell.openExternal('https://github.com/Montys-spec/underleaf') }
+      ]
     }
   ]
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
@@ -282,6 +306,19 @@ function registerIpc(): void {
     }
     return openProject(res.filePath)
   })
+  ipcMain.handle('project:addTemplate', async (_e, templateId: string) => {
+    const p = requireProject()
+    if ((await p.info()).texFiles.length) throw new Error('This project already has LaTeX files.')
+    const template = getTemplate(templateId)
+    for (const [rel, content] of Object.entries(template.files)) {
+      const dest = p.resolve(rel)
+      if (existsSync(dest)) continue
+      await fs.mkdir(path.dirname(dest), { recursive: true })
+      await atomicWriteFile(dest, content)
+    }
+    await p.saveSettings({ ...p.settings, mainFile: 'main.tex', ...(template.compiler && { compiler: template.compiler }) })
+    return p.info()
+  })
   ipcMain.handle('project:close', async () => {
     await runner.stopAndWait()
     texlab.stop()
@@ -337,7 +374,7 @@ function registerIpc(): void {
     const p = requireProject()
     if (!sources) {
       const res = await dialog.showOpenDialog(win!, {
-        title: 'Upload Files',
+        title: 'Add Files',
         buttonLabel: 'Add to Project',
         properties: ['openFile', 'multiSelections']
       })
@@ -375,6 +412,7 @@ function registerIpc(): void {
     }
     return res
   })
+  ipcMain.handle('compile:hasLatex', () => findExecutable('latexmk') !== null)
   ipcMain.handle('compile:stop', () => runner.stopAndWait())
   ipcMain.handle('compile:clearCache', async () => {
     await runner.stopAndWait()
@@ -489,6 +527,7 @@ function registerIpc(): void {
     if (closeTimer) clearTimeout(closeTimer)
     closeTimer = undefined
   })
+  ipcMain.on('app:close-window', () => win?.close())
   ipcMain.on('app:confirm-close', () => {
     if (closeTimer) clearTimeout(closeTimer)
     closeTimer = undefined

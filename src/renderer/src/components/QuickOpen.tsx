@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { filterQuickOpenItems, type QuickOpenItem } from '@shared/quickOpen'
 import type { ProjectOutlineItem } from '@shared/types'
+import { useDialog } from './focus'
 import { fileIconFor, OutlineIcon, SearchIcon } from './icons'
 
 export type { QuickOpenItem }
@@ -16,17 +17,19 @@ interface Props {
 export function QuickOpen({ files, outline, onSelect, onClose }: Props) {
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState(0)
-  const inputRef = useRef<HTMLInputElement>(null)
-
-  useEffect(() => {
-    inputRef.current?.focus()
-  }, [])
+  const dialog = useRef<HTMLDivElement>(null)
+  const list = useRef<HTMLUListElement>(null)
+  useDialog(dialog, onClose)
 
   const items = useMemo(() => filterQuickOpenItems(files, outline, query), [files, outline, query])
 
   useEffect(() => {
     setSelected(0)
   }, [query])
+
+  useEffect(() => {
+    list.current?.children[selected]?.scrollIntoView({ block: 'nearest' })
+  }, [selected, items])
 
   const pick = (item: QuickOpenItem | undefined) => {
     if (!item) return
@@ -37,18 +40,20 @@ export function QuickOpen({ files, outline, onSelect, onClose }: Props) {
 
   return (
     <div className="modal-backdrop quick-open-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="quick-open" role="dialog" aria-label="Quick Open">
+      <div ref={dialog} className="quick-open" role="dialog" aria-modal="true" aria-label="Go to file or section">
         <div className="quick-open-input">
           <SearchIcon size={15} />
           <input
-            ref={inputRef}
             value={query}
+            role="combobox"
+            aria-expanded
+            aria-controls="quick-open-list"
+            aria-activedescendant={items.length ? `quick-open-${selected}` : undefined}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Go to file or section… (prefix @ for sections only)"
+            placeholder="Go to a file or section (type @ for sections only)"
             spellCheck={false}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') onClose()
-              else if (e.key === 'ArrowDown') {
+              if (e.key === 'ArrowDown') {
                 e.preventDefault()
                 setSelected((i) => (items.length ? (i + 1) % items.length : 0))
               } else if (e.key === 'ArrowUp') {
@@ -61,15 +66,19 @@ export function QuickOpen({ files, outline, onSelect, onClose }: Props) {
             }}
           />
         </div>
-        <ul className="quick-open-list">
-          {items.length === 0 && <li className="quick-open-empty">No matching files or sections.</li>}
+        <ul ref={list} id="quick-open-list" className="quick-open-list" role="listbox" aria-label="Results">
+          {items.length === 0 && <li className="quick-open-empty">Nothing with that name.</li>}
           {items.map((item, i) => {
             const Icon = item.kind === 'file' ? fileIconFor(item.path) : OutlineIcon
             return (
               <li key={item.kind === 'file' ? `f:${item.path}` : `s:${item.file}:${item.line}:${i}`}>
                 <button
+                  id={`quick-open-${i}`}
+                  role="option"
+                  aria-selected={i === selected}
+                  tabIndex={-1}
                   className={`quick-open-item${i === selected ? ' selected' : ''}`}
-                  onMouseEnter={() => setSelected(i)}
+                  onMouseMove={() => setSelected(i)}
                   onClick={() => pick(item)}
                 >
                   <Icon size={14} />

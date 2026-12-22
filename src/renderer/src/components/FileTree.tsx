@@ -1,4 +1,5 @@
-import { memo, useEffect, useState, type DragEvent, type MouseEvent } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
+import { treeKey, visibleRows } from '@shared/listNav'
 import type { FileNode } from '@shared/types'
 import { ChevronIcon, FolderIcon, FolderOpenIcon, NewFileIcon, NewFolderIcon, StarIcon, UploadIcon, fileIconFor } from './icons'
 
@@ -14,6 +15,8 @@ interface Props {
   onNewFile: (dir: string) => void
   onNewFolder: (dir: string) => void
   onUpload: (dir: string) => void
+  onRename: (node: FileNode) => void
+  onDelete: (node: FileNode) => void
   onMove: (from: string, toDir: string) => void
   onDropExternal: (toDir: string, files: File[]) => void
 }
@@ -28,6 +31,10 @@ export const FileTree = memo(function FileTree(props: Props) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [selected, setSelected] = useState<FileNode | null>(null)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
+  const list = useRef<HTMLUListElement>(null)
+  const rows = useMemo(() => visibleRows(tree, expanded), [tree, expanded])
+  // Tab enters the tree at one row; the arrow keys move from there.
+  const tabStop = rows.some((r) => r.node.path === selected?.path) ? selected!.path : rows[0]?.node.path
 
   useEffect(() => {
     if (!activePath) return
@@ -53,6 +60,32 @@ export const FileTree = memo(function FileTree(props: Props) {
       else next.add(path)
       return next
     })
+
+  const onKeyDown = (e: KeyboardEvent, node: FileNode) => {
+    e.stopPropagation()
+    const row = e.currentTarget
+    if (e.key === 'F2') {
+      e.preventDefault()
+      props.onRename(node)
+    } else if (e.key === 'Backspace' && e.metaKey) {
+      e.preventDefault()
+      props.onDelete(node)
+    } else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+      e.preventDefault()
+      const r = row.getBoundingClientRect()
+      props.onContextMenu(node, r.left + 40, r.bottom)
+    } else if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+      const action = treeKey(rows, node.path, e.key, expanded)
+      if (!action) return
+      e.preventDefault()
+      if (action.type === 'toggle') toggle(action.path)
+      else if (action.type === 'open') props.onOpen(action.path)
+      else {
+        setSelected(rows.find((r) => r.node.path === action.path)!.node)
+        list.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(action.path)}"]`)?.focus()
+      }
+    }
+  }
 
   const onDragOver = (e: DragEvent, dir: string) => {
     const internal = e.dataTransfer.types.includes(DRAG_TYPE)
@@ -85,8 +118,15 @@ export const FileTree = memo(function FileTree(props: Props) {
       if (selected?.path === node.path) classes.push('selected')
       if (isDir && dropTarget === node.path) classes.push('drop-target')
       return (
-        <li key={node.path}>
+        <li key={node.path} role="none">
           <div
+            role="treeitem"
+            aria-level={depth + 1}
+            aria-expanded={isDir ? open : undefined}
+            aria-selected={selected?.path === node.path}
+            tabIndex={node.path === tabStop ? 0 : -1}
+            data-path={node.path}
+            onKeyDown={(e) => onKeyDown(e, node)}
             className={classes.join(' ')}
             style={{ paddingLeft: 8 + depth * 14 }}
             draggable
@@ -122,7 +162,7 @@ export const FileTree = memo(function FileTree(props: Props) {
             )}
             {props.dirty.has(node.path) && <span className="tree-dirty" title="Unsaved changes" />}
           </div>
-          {isDir && open && node.children && node.children.length > 0 && <ul>{renderNodes(node.children, depth + 1)}</ul>}
+          {isDir && open && node.children && node.children.length > 0 && <ul role="group">{renderNodes(node.children, depth + 1)}</ul>}
         </li>
       )
     })
@@ -132,13 +172,13 @@ export const FileTree = memo(function FileTree(props: Props) {
       <div className="pane-header">
         <span className="pane-title">Files</span>
         <div className="pane-actions">
-          <button className="icon-btn" title="New file" onClick={() => props.onNewFile(targetDir)}>
+          <button className="icon-btn" title="New file (⌘N)" onClick={() => props.onNewFile(targetDir)}>
             <NewFileIcon />
           </button>
           <button className="icon-btn" title="New folder" onClick={() => props.onNewFolder(targetDir)}>
             <NewFolderIcon />
           </button>
-          <button className="icon-btn" title="Upload files" onClick={() => props.onUpload(targetDir)}>
+          <button className="icon-btn" title="Add files from your Mac" onClick={() => props.onUpload(targetDir)}>
             <UploadIcon />
           </button>
         </div>
@@ -156,8 +196,8 @@ export const FileTree = memo(function FileTree(props: Props) {
           props.onContextMenu(null, e.clientX, e.clientY)
         }}
       >
-        <ul className="tree-root">{renderNodes(tree, 0)}</ul>
-        {tree.length === 0 && <p className="tree-empty">This folder is empty. Create a file to get started.</p>}
+        <ul ref={list} className="tree-root" role="tree" aria-label="Project files">{renderNodes(tree, 0)}</ul>
+        {tree.length === 0 && <p className="tree-empty">This folder is empty.</p>}
       </div>
     </div>
   )

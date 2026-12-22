@@ -1,16 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { CompileTargetMode, Compiler, LspStatus, ProjectSettings, TemplateInfo, ThemePreference, WordCount } from '@shared/types'
 import { getPrefs, type Prefs } from '../prefs'
+import { moveFocus, useDialog } from './focus'
 
 function Modal({ title, children, onClose, wide }: { title: string; children: ReactNode; onClose: () => void; wide?: boolean }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
+  const ref = useRef<HTMLDivElement>(null)
+  useDialog(ref, onClose)
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={`modal${wide ? ' modal-wide' : ''}`} role="dialog" aria-label={title}>
+      <div ref={ref} className={`modal${wide ? ' modal-wide' : ''}`} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
         <h2>{title}</h2>
         {children}
       </div>
@@ -131,7 +129,7 @@ export function SettingsDialog({
   const [prefs, setPrefsDraft] = useState(getPrefs())
   const [languages, setLanguages] = useState<string[]>([])
   useEffect(() => {
-    window.underleaf.spellLanguages().then((ls) => setLanguages([...ls].sort((a, b) => languageName(a).localeCompare(languageName(b)))), () => {})
+    window.underleaf.spellLanguages().then((ls) => setLanguages(namedLanguages(ls)), () => {})
   }, [])
   const files = texFiles.includes(draft.mainFile) ? texFiles : [draft.mainFile, ...texFiles]
   const check = (key: 'autoCompile' | 'spellCheck' | 'styleHints', label: string, hint: string) => (
@@ -164,39 +162,39 @@ export function SettingsDialog({
               ))}
             </select>
           </label>
-          <p className="hint">Auto detects XeLaTeX when fontspec, unicode-math or polyglossia is loaded, and respects % !TEX program comments.</p>
+          <p className="hint">Auto picks the engine your document needs, so you rarely have to change this.</p>
           <details className="settings-advanced">
             <summary>Advanced build options</summary>
             <div className="settings-advanced-body">
               <label className="field">
-                <span>Compile target</span>
+                <span>What to compile</span>
                 <select
                   value={draft.compileTargetMode ?? 'auto'}
                   onChange={(e) => setDraft({ ...draft, compileTargetMode: e.target.value as CompileTargetMode })}
                 >
-                  <option value="auto">Auto (standalone open file, subfiles → root, else main)</option>
-                  <option value="main">Always compile main document</option>
+                  <option value="auto">The open document, or its main document</option>
+                  <option value="main">Always the main document</option>
                 </select>
               </label>
               <label className="check-field">
                 <input type="checkbox" checked={Boolean(draft.draftMode)} onChange={(e) => setDraft({ ...draft, draftMode: e.target.checked })} />
                 <span>
-                  Draft mode (fast single pass)
-                  <small>Skips bibliography and extra cross-reference passes for fast editing on long theses.</small>
+                  Draft mode (faster)
+                  <small>Skips the bibliography and updated references. Handy while writing a long thesis.</small>
                 </span>
               </label>
               <label className="check-field">
                 <input type="checkbox" checked={prefs.savePdf} onChange={(e) => setPrefsDraft({ ...prefs, savePdf: e.target.checked })} />
                 <span>
-                  Auto-save PDF next to .tex on every clean build
-                  <small>You can also click “Save PDF” in the toolbar anytime to save on demand.</small>
+                  Save the PDF next to the .tex file automatically
+                  <small>After every build without errors. “Save PDF” above the preview does it once.</small>
                 </span>
               </label>
               <label className="check-field">
                 <input type="checkbox" checked={Boolean(draft.shellEscape)} onChange={(e) => setDraft({ ...draft, shellEscape: e.target.checked })} />
                 <span>
-                  Enable <code>-shell-escape</code>
-                  <small>Required for packages like minted or svg. Only enable on trusted projects.</small>
+                  Let documents run programs (<code>-shell-escape</code>)
+                  <small>Needed by packages such as minted or svg. Turn it on only for projects you trust.</small>
                 </span>
               </label>
             </div>
@@ -235,11 +233,11 @@ export function SettingsDialog({
               </select>
             </label>
           )}
-          {check('styleHints', 'Style hints (chktex)', 'Typographic suggestions, shown as dotted underlines. Needs texlab.')}
+          {check('styleHints', 'Style hints', 'Typography suggestions, shown as dotted underlines.')}
           <p className={`lsp-status ${lspStatus.available ? 'ok' : 'off'}`}>
             {lspStatus.available
-              ? `texlab ${lspStatus.version ?? ''} is active: smart completion, hover info, go to definition (F12), rename (F2), format (⇧⌥F).`
-              : lspStatus.error ?? 'texlab is not running.'}
+              ? `Smart help is on: suggestions while you type, explanations on hover, go to definition (F12), rename (F2) and tidy up (⇧⌥F). Powered by texlab ${lspStatus.version ?? ''}.`
+              : `Smart help is off. ${lspStatus.error ?? 'texlab is not running.'}`}
           </p>
         </section>
       </div>
@@ -291,7 +289,7 @@ export function WordCountDialog({ onClose }: { onClose: () => void }) {
               </tbody>
             </table>
           )}
-          <p className="hint">Counted with texcount, following \input and \include from the main document.</p>
+          <p className="hint">Counts the main document and every file it includes.</p>
         </>
       )}
       <div className="modal-actions">
@@ -328,18 +326,38 @@ export function DiffDialog({ path, onClose }: { path: string; onClose: () => voi
   )
 }
 
-export function TemplateDialog({ onPick, onClose }: { onPick: (id: string) => void; onClose: () => void }) {
+export function TemplateDialog({
+  title = 'New project',
+  confirmLabel = 'Choose location…',
+  onPick,
+  onClose
+}: {
+  title?: string
+  confirmLabel?: string
+  onPick: (id: string) => void
+  onClose: () => void
+}) {
   const [templates, setTemplates] = useState<TemplateInfo[]>([])
   const [selected, setSelected] = useState('article')
   useEffect(() => {
     window.underleaf.listTemplates().then(setTemplates)
   }, [])
   return (
-    <Modal title="New project" onClose={onClose} wide>
-      <div className="template-grid">
+    <Modal title={title} onClose={onClose} wide>
+      <div
+        className="template-grid"
+        role="radiogroup"
+        aria-label="Template"
+        onKeyDown={(e) => {
+          if (moveFocus(e, [...e.currentTarget.querySelectorAll<HTMLElement>('.template-card')])) (document.activeElement as HTMLElement).click()
+        }}
+      >
         {templates.map((t) => (
           <button
             key={t.id}
+            role="radio"
+            aria-checked={selected === t.id}
+            tabIndex={selected === t.id ? 0 : -1}
             className={`template-card${selected === t.id ? ' selected' : ''}`}
             onClick={() => setSelected(t.id)}
             onDoubleClick={() => onPick(t.id)}
@@ -351,7 +369,80 @@ export function TemplateDialog({ onPick, onClose }: { onPick: (id: string) => vo
       </div>
       <div className="modal-actions">
         <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn btn-primary" onClick={() => onPick(selected)}>Choose location…</button>
+        <button className="btn btn-primary" onClick={() => onPick(selected)} autoFocus>{confirmLabel}</button>
+      </div>
+    </Modal>
+  )
+}
+
+const SHORTCUTS: { title: string; keys: [string, string][] }[] = [
+  {
+    title: 'Writing',
+    keys: [
+      ['⌘S', 'Save and recompile'],
+      ['⌘B / ⌘I', 'Bold / italic'],
+      ['⌘/', 'Comment out a line'],
+      ['⌘F', 'Find in this file'],
+      ['⌥⌘1 / ⌥⌘2', 'Code / Visual Editor'],
+      ['⌃Space', 'Suggestions']
+    ]
+  },
+  {
+    title: 'PDF',
+    keys: [
+      ['⌘↵ or ⌘R', 'Recompile'],
+      ['⌘J', 'Show this place in the PDF'],
+      ['Double-click', 'Show this place in the text'],
+      ['⌥⌘F', 'Find in the PDF'],
+      ['⌘+ / ⌘−', 'Zoom'],
+      ['⌘0', 'Fit to width']
+    ]
+  },
+  {
+    title: 'Finding your way',
+    keys: [
+      ['⌘P', 'Go to a file or section'],
+      ['⇧⌘F', 'Find in all files'],
+      ['F8', 'Next error'],
+      ['⌘L', 'Build messages'],
+      ['⌃Tab', 'Next tab'],
+      ['⌘W', 'Close tab']
+    ]
+  },
+  {
+    title: 'Window',
+    keys: [
+      ['⌃⌘S', 'Show or hide the sidebar'],
+      ['⇧⌘O', 'Show or hide the outline'],
+      ['⇧⌘G', 'Versions'],
+      ['⇧⌘C', 'Word count'],
+      ['⌘,', 'Settings']
+    ]
+  }
+]
+
+export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
+  return (
+    <Modal title="Keyboard shortcuts" onClose={onClose} wide>
+      <div className="shortcuts">
+        {SHORTCUTS.map((group) => (
+          <section key={group.title}>
+            <h3>{group.title}</h3>
+            <dl>
+              {group.keys.map(([keys, what]) => (
+                <div key={keys}>
+                  <dt>{what}</dt>
+                  <dd>
+                    <kbd>{keys}</kbd>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        ))}
+      </div>
+      <div className="modal-actions">
+        <button className="btn btn-primary" onClick={onClose} autoFocus>Done</button>
       </div>
     </Modal>
   )
@@ -359,12 +450,18 @@ export function TemplateDialog({ onPick, onClose }: { onPick: (id: string) => vo
 
 const displayNames = new Intl.DisplayNames(['en'], { type: 'language' })
 
-function languageName(code: string): string {
+/** The name of a macOS spelling language, or its code when it has no known name. */
+export function languageName(code: string): string {
   try {
     return displayNames.of(code.replace('_', '-')) ?? code
   } catch {
     return code
   }
+}
+
+/** Languages with a proper name, sorted by it; a few macOS dictionaries only have a cryptic code. */
+export function namedLanguages(codes: string[]): string[] {
+  return codes.filter((c) => languageName(c).toLowerCase() !== c.replace('_', '-').toLowerCase()).sort((a, b) => languageName(a).localeCompare(languageName(b)))
 }
 
 export function errorMessage(err: unknown): string {
