@@ -61,7 +61,8 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
 export class CompileRunner {
   private child?: ChildProcess
   private exitPromise?: Promise<void>
-  private cancelled = false
+  /** Bumped by every new compile and every stop; a run whose number is out of date has been cancelled. */
+  private generation = 0
 
   async compile(
     project: Project,
@@ -70,7 +71,8 @@ export class CompileRunner {
     onStage?: (stage: CompileStageEvent) => void
   ): Promise<CompileResult> {
     await this.stopAndWait()
-    this.cancelled = false
+    const run = ++this.generation
+    const isCancelled = () => run !== this.generation
     const started = Date.now()
     const { mainFile, compiler } = await resolveTarget(project, activeFile)
     const mainAbs = project.resolve(mainFile)
@@ -132,6 +134,9 @@ export class CompileRunner {
       }
     }
 
+    // Stopped, or replaced by a newer compile, while the document was still being looked up.
+    if (isCancelled()) return { ...failure(started, mainFile, compiler, 'Cancelled'), status: 'cancelled', entries: [] }
+
     let exitCode: number | null = null
     let resolveExit!: () => void
     this.exitPromise = new Promise<void>((r) => {
@@ -176,7 +181,7 @@ export class CompileRunner {
       .catch(() => false)
 
     const hasErrors = entries.some((e) => e.level === 'error')
-    const status = this.cancelled ? 'cancelled' : exitCode === 0 && !hasErrors ? 'success' : 'failure'
+    const status = isCancelled() ? 'cancelled' : exitCode === 0 && !hasErrors ? 'success' : 'failure'
     // Keep a copy beside the source, like a normal LaTeX setup. Only clean builds overwrite it,
     // so a broken compile never replaces the last good PDF.
     let savedPdf: string | undefined
@@ -207,9 +212,9 @@ export class CompileRunner {
   }
 
   stop(): void {
+    this.generation++
     const child = this.child
     if (!child) return
-    this.cancelled = true
     killProcessGroup(child, 'SIGTERM')
     const force = setTimeout(() => {
       if (this.child === child) killProcessGroup(child, 'SIGKILL')
@@ -218,7 +223,6 @@ export class CompileRunner {
   }
 
   async stopAndWait(): Promise<void> {
-    if (!this.child) return
     const wait = this.exitPromise
     this.stop()
     if (wait) await wait

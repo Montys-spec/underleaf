@@ -213,7 +213,8 @@ export interface UnderleafApi {
 
   readFile(path: string): Promise<string>
   readBinary(path: string): Promise<Uint8Array>
-  writeFile(path: string, content: string): Promise<void>
+  /** Saves a file of the project at `root`; refused when another project is open by now. */
+  writeFile(root: string, path: string, content: string): Promise<void>
   createFile(path: string): Promise<void>
   createFolder(path: string): Promise<void>
   renamePath(from: string, to: string): Promise<void>
@@ -274,6 +275,8 @@ export interface UnderleafApi {
   onFsChange(cb: (e: FsChangeEvent) => void): () => void
   onMenu(cb: (command: MenuCommand) => void): () => void
   onCloseRequest(cb: () => void): () => void
+  /** Tells the app the page is handling the close, so it is not forced after a timeout. */
+  holdClose(): void
   confirmClose(): void
 }
 
@@ -290,7 +293,7 @@ export type MenuCommand =
   | 'zoom-in'
   | 'zoom-out'
   | 'zoom-fit'
-  | 'reload-project'
+  | 'open-pending'
   | 'word-count'
   | 'search'
   | 'export-pdf'

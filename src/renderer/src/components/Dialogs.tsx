@@ -75,10 +75,18 @@ export interface ConfirmRequest {
   confirmLabel: string
   danger?: boolean
   onConfirm: () => Promise<void> | void
+  /** Runs when the dialog is dismissed without confirming. */
+  onCancel?: () => void
+  /** Puts the keyboard focus on Cancel, for choices that lose work. */
+  focusCancel?: boolean
 }
 
 export function ConfirmDialog({ req, onClose }: { req: ConfirmRequest; onClose: () => void }) {
   const [error, setError] = useState<string | null>(null)
+  const cancel = () => {
+    req.onCancel?.()
+    onClose()
+  }
   const confirm = async () => {
     try {
       await req.onConfirm()
@@ -88,12 +96,12 @@ export function ConfirmDialog({ req, onClose }: { req: ConfirmRequest; onClose: 
     }
   }
   return (
-    <Modal title={req.title} onClose={onClose}>
+    <Modal title={req.title} onClose={cancel}>
       <div className="modal-body">{req.message}</div>
       {error && <p className="form-error">{error}</p>}
       <div className="modal-actions">
-        <button className="btn" onClick={onClose}>Cancel</button>
-        <button className={`btn ${req.danger ? 'btn-danger' : 'btn-primary'}`} onClick={confirm} autoFocus>{req.confirmLabel}</button>
+        <button className="btn" onClick={cancel} autoFocus={req.focusCancel}>Cancel</button>
+        <button className={`btn ${req.danger ? 'btn-danger' : 'btn-primary'}`} onClick={confirm} autoFocus={!req.focusCancel}>{req.confirmLabel}</button>
       </div>
     </Modal>
   )

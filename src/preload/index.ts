@@ -19,7 +19,7 @@ const api: UnderleafApi = {
 
   readFile: (p) => ipcRenderer.invoke('fs:read', p),
   readBinary: (p) => ipcRenderer.invoke('fs:readBinary', p),
-  writeFile: (p, content) => ipcRenderer.invoke('fs:write', p, content),
+  writeFile: (root, p, content) => ipcRenderer.invoke('fs:write', root, p, content),
   createFile: (p) => ipcRenderer.invoke('fs:createFile', p),
   createFolder: (p) => ipcRenderer.invoke('fs:createFolder', p),
   renamePath: (from, to) => ipcRenderer.invoke('fs:rename', from, to),
@@ -78,6 +78,7 @@ const api: UnderleafApi = {
     ipcRenderer.on('app:before-close', listener)
     return () => ipcRenderer.removeListener('app:before-close', listener)
   },
+  holdClose: () => ipcRenderer.send('app:hold-close'),
   confirmClose: () => ipcRenderer.send('app:confirm-close')
 }
 

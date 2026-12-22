@@ -40,12 +40,15 @@ const AUTOSAVE_MS = 800
 const AUTOCOMPILE_MS = 2500
 const SPLITTER_W = 5
 
+/** What replaces the workspace: the start page, a picked or new project, or one opened from Finder. */
+export type LeaveTarget = 'home' | 'open' | 'new' | 'pending'
+
 type SidebarTab = 'files' | 'search' | 'git'
 
 interface Props {
   initial: ProjectInfo
   /** Called after unsaved work is flushed; the parent decides what replaces the workspace. */
-  onLeave: (next: 'home' | 'open' | 'new') => void
+  onLeave: (next: LeaveTarget) => void
 }
 
 function joinPath(dir: string, name: string): string {
@@ -341,7 +344,7 @@ export function Workspace({ initial, onLeave }: Props) {
           if (!docSnapshot) continue
           const content = docSnapshot.toString()
           try {
-            await api.writeFile(path, content)
+            await api.writeFile(initial.root, path, content)
             manager.markSaved(path, docSnapshot)
             texlabRef.current?.didSave(`${initial.root}/${path}`)
             wroteAny = true
@@ -366,6 +369,31 @@ export function Workspace({ initial, onLeave }: Props) {
     saveChainRef.current = p
     await p
   }, [initial.root, manager, refreshPreamble, refreshProjectOutline, refreshSymbols, showError])
+
+  /** Saves open files. If some could not be saved, asks before their edits would be lost. */
+  const saveOrAsk = useCallback(
+    async (paths?: string[]): Promise<boolean> => {
+      await saveAll()
+      const stuck = manager.dirtyPaths().filter((p) => !paths || paths.includes(p))
+      if (!stuck.length) return true
+      return new Promise((resolve) =>
+        setConfirm({
+          title: 'Unsaved changes',
+          message: (
+            <p>
+              Your edits in <b>{stuck.join(', ')}</b> could not be saved, or the file also changed on disk. Continue and lose these edits?
+            </p>
+          ),
+          confirmLabel: 'Discard edits',
+          danger: true,
+          focusCancel: true,
+          onConfirm: () => resolve(true),
+          onCancel: () => resolve(false)
+        })
+      )
+    },
+    [manager, saveAll]
+  )
 
   const compile = useCallback(async () => {
     window.clearTimeout(autocompileTimer.current)
@@ -430,7 +458,7 @@ export function Workspace({ initial, onLeave }: Props) {
   const closeTabs = useCallback(
     async (paths: string[], { save: shouldSave = true } = {}) => {
       if (paths.length === 0) return
-      if (shouldSave) await saveAll()
+      if (shouldSave && !(await saveOrAsk(paths))) return
       for (const p of paths) manager.close(p)
       setDirty(new Set(manager.dirtyPaths()))
       setConflicted((prev) => {
@@ -449,7 +477,7 @@ export function Workspace({ initial, onLeave }: Props) {
       if (neighbour) await openFile(neighbour)
       else setActive(null)
     },
-    [manager, openFile, saveAll]
+    [manager, openFile, saveOrAsk]
   )
 
   const openAt = useCallback(
@@ -490,7 +518,7 @@ export function Workspace({ initial, onLeave }: Props) {
         if (docSnap) {
           try {
             const content = docSnap.toString()
-            await api.writeFile(path, content)
+            await api.writeFile(initial.root, path, content)
             manager.markSaved(path, docSnap)
             texlabRef.current?.didSave(`${initial.root}/${path}`)
             setDirty(new Set(manager.dirtyPaths()))
@@ -582,11 +610,10 @@ export function Workspace({ initial, onLeave }: Props) {
   }, [compile])
 
   const leave = useCallback(
-    async (next: 'home' | 'open' | 'new') => {
-      await saveAll()
-      onLeave(next)
+    async (next: LeaveTarget) => {
+      if (await saveOrAsk()) onLeave(next)
     },
-    [onLeave, saveAll]
+    [onLeave, saveOrAsk]
   )
 
   // ---- File operations -------------------------------------------------------------------
@@ -1162,6 +1189,9 @@ export function Workspace({ initial, onLeave }: Props) {
           case 'new-project':
             void leave('new')
             break
+          case 'open-pending':
+            void leave('pending')
+            break
         }
       }),
     [active, closeTabs, compile, exportPdf, jumpNextError, leave, newFile, saveAll, setEditorMode, syncToPdf]
@@ -1201,9 +1231,10 @@ export function Workspace({ initial, onLeave }: Props) {
   useEffect(
     () =>
       api.onCloseRequest(() => {
-        void saveAll().finally(() => api.confirmClose())
+        api.holdClose()
+        void saveOrAsk().then((ok) => ok && api.confirmClose())
       }),
-    [saveAll]
+    [saveOrAsk]
   )
 
   // ---- Layout ------------------------------------------------------------------------------

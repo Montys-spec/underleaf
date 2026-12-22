@@ -183,8 +183,7 @@ function buildMenu(): void {
         { label: 'Zoom PDF Out', accelerator: 'CmdOrCtrl+-', click: () => sendMenu('zoom-out') },
         { label: 'Fit PDF to Width', accelerator: 'CmdOrCtrl+0', click: () => sendMenu('zoom-fit') },
         { type: 'separator' },
-        { role: 'reload' },
-        { role: 'toggleDevTools' },
+        ...(app.isPackaged ? [] : ([{ role: 'reload' }, { role: 'toggleDevTools' }] as MenuItemConstructorOptions[])),
         { role: 'togglefullscreen' }
       ]
     },
@@ -231,7 +230,8 @@ function registerPdfProtocol(): void {
 function registerIpc(): void {
   ipcMain.handle('project:recent', () => readRecent())
   ipcMain.handle('project:initial', async () => {
-    const root = pendingOpen
+    // Falls back to the open project, so reloading the window returns to it.
+    const root = pendingOpen ?? project?.root
     pendingOpen = null
     return root && existsSync(root) ? openProject(root) : null
   })
@@ -284,8 +284,12 @@ function registerIpc(): void {
 
   ipcMain.handle('fs:read', (_e, rel: string) => fs.readFile(requireProject().resolve(rel), 'utf8'))
   ipcMain.handle('fs:readBinary', async (_e, rel: string) => new Uint8Array(await fs.readFile(requireProject().resolve(rel))))
-  ipcMain.handle('fs:write', async (_e, rel: string, content: string) => {
-    await requireProject().writeFileAtomic(rel, content)
+  // `root` names the project the text was edited in, so a late save can never land in a
+  // same-named file of a project that was opened in the meantime.
+  ipcMain.handle('fs:write', async (_e, root: string, rel: string, content: string) => {
+    const p = requireProject()
+    if (p.root !== root) throw new Error(`"${rel}" was not saved because its project is no longer open.`)
+    await p.writeFileAtomic(rel, content)
   })
   ipcMain.handle('fs:createFile', async (_e, rel: string) => {
     const p = requireProject()
@@ -337,7 +341,8 @@ function registerIpc(): void {
     const res = await runner.compile(p, activeFile, savePdf, (stage) => {
       win?.webContents.send('compile:stage', stage)
     })
-    if (res.status !== 'cancelled') {
+    // The project may have been switched while this was running.
+    if (res.status !== 'cancelled' && project === p) {
       builtFile = res.mainFile
       pdfVersion++
       texlab.updateAuxDir(p.buildDirFor(res.mainFile))
@@ -452,6 +457,11 @@ function registerIpc(): void {
     nativeTheme.themeSource = theme
     win?.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#161b22' : '#ffffff')
   })
+  // The page is alive and handling the close (perhaps asking about unsaved work), so don't force it.
+  ipcMain.on('app:hold-close', () => {
+    if (closeTimer) clearTimeout(closeTimer)
+    closeTimer = undefined
+  })
   ipcMain.on('app:confirm-close', () => {
     if (closeTimer) clearTimeout(closeTimer)
     closeTimer = undefined
@@ -487,10 +497,17 @@ function createWindow(): void {
     if (closingConfirmed || !win || win.webContents.isDestroyed()) return
     e.preventDefault()
     win.webContents.send('app:before-close')
+    if (closeTimer) clearTimeout(closeTimer)
     closeTimer = setTimeout(() => {
       closingConfirmed = true
       win?.close()
     }, 3000)
+  })
+  // If the page crashes, bring it back with the same project instead of leaving a blank window.
+  win.webContents.on('render-process-gone', (_e, details) => {
+    if (details.reason === 'clean-exit' || !win || win.isDestroyed()) return
+    console.error('[renderer]', details.reason)
+    win.webContents.reload()
   })
   win.on('closed', () => {
     if (closeTimer) clearTimeout(closeTimer)
@@ -542,15 +559,11 @@ app.on('open-file', (e, file) => {
   e.preventDefault()
   const root = resolveProjectRoot(file)
   if (!root) return
-  if (!win || win.isDestroyed() || win.webContents.isLoading()) {
-    pendingOpen = root
-  } else {
-    openProject(root)
-      .then(() => {
-        if (win && !win.isDestroyed()) win.webContents.send('menu', 'reload-project')
-      })
-      .catch((err) => console.error('[open-file]', err))
-  }
+  pendingOpen = root
+  if (!app.isReady()) return
+  if (!win || win.isDestroyed()) createWindow()
+  // The window saves its open files first, then asks for the pending project.
+  else if (!win.webContents.isLoading()) sendMenu('open-pending')
 })
 
 app.whenReady().then(() => {

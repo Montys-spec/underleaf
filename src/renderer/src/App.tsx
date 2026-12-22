@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ProjectInfo, RecentProject } from '@shared/types'
 import { errorMessage, TemplateDialog } from './components/Dialogs'
 import { FolderIcon, LeafIcon, NewFolderIcon } from './components/icons'
-import { Workspace } from './components/Workspace'
+import { Workspace, type LeaveTarget } from './components/Workspace'
 
 const api = window.underleaf
 
@@ -12,12 +12,17 @@ export default function App() {
   const [ready, setReady] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [pickTemplate, setPickTemplate] = useState(false)
+  /** Counts opened projects, so opening the same folder again also starts a fresh workspace. */
+  const opened = useRef(0)
 
   const run = useCallback(async (fn: () => Promise<ProjectInfo | null>) => {
     try {
       setError(null)
       const p = await fn()
-      if (p) setProject(p)
+      if (p) {
+        opened.current++
+        setProject(p)
+      }
       return p
     } catch (err) {
       setError(errorMessage(err))
@@ -36,11 +41,11 @@ export default function App() {
   useEffect(
     () =>
       api.onMenu((cmd) => {
-        if (cmd === 'reload-project') void run(() => api.refreshProject())
         // While a project is open the workspace handles these, after saving its edits.
         if (project) return
         if (cmd === 'open-project') void run(() => api.openProjectDialog())
         if (cmd === 'new-project') setPickTemplate(true)
+        if (cmd === 'open-pending') void run(() => api.getInitialProject())
       }),
     [project, run]
   )
@@ -51,8 +56,9 @@ export default function App() {
   }, [project])
 
   const leave = useCallback(
-    async (next: 'home' | 'open' | 'new') => {
+    async (next: LeaveTarget) => {
       if (next === 'open' && !(await run(() => api.openProjectDialog()))) return
+      if (next === 'pending' && !(await run(() => api.getInitialProject()))) return
       if (next === 'new') {
         // The template dialog creates the project; the current workspace stays until then.
         setPickTemplate(true)
@@ -81,7 +87,7 @@ export default function App() {
   if (project)
     return (
       <>
-        <Workspace key={project.root} initial={project} onLeave={leave} />
+        <Workspace key={`${opened.current}:${project.root}`} initial={project} onLeave={leave} />
         {templateDialog}
       </>
     )
