@@ -182,6 +182,35 @@ export function cleanDeletion(state: EditorState, parse: VisualDoc, from: number
     const cut = out.find((s) => s.from > n.from && s.from <= n.to && s.to > n.to)
     if (cut && text(cut.to, state.doc.lineAt(cut.to).to).trim() !== '') out = subtract(out, { from: n.to, to: n.to + 1 })
   }
+  return withoutEmptyLists(state, parse, out)
+}
+
+/** Text before the first \item is an error, and so is a list without any: keep an \item for text that stays, or drop the empty list. */
+function withoutEmptyLists(state: EditorState, parse: VisualDoc, spans: Span[]): Span[] {
+  let out = spans
+  if (!out.length) return out
+  const deleted = (n: Span) => out.some((s) => s.from <= n.from && s.to >= n.to)
+  const lost = parse.nodes.filter((n) => n.kind === 'item' && deleted(n))
+  if (!lost.length) return out
+  // Inner lists come first, so a list that only held an emptied one is seen as empty as well.
+  for (const [a, b] of envPairs(parse.nodes)) {
+    if (a.kind !== 'begin' || !a.list || a.to > lost[lost.length - 1].from || b.from < lost[0].to || deleted(a)) continue
+    const inside = parse.nodes.filter((n): n is Extract<VNode, { kind: 'item' }> => n.kind === 'item' && n.from >= a.to && n.to <= b.from)
+    const items = inside.filter((n) => n.depth === inside[0].depth)
+    const kept = items.findIndex((n) => !deleted(n))
+    if (!items.length || kept === 0) continue
+    const end = kept === -1 ? b.from : items[kept].from
+    let rest = ''
+    let at = a.to
+    for (const s of out) {
+      if (s.to <= at || s.from >= end) continue
+      rest += state.sliceDoc(at, Math.max(at, s.from))
+      at = Math.max(at, s.to)
+    }
+    rest += state.sliceDoc(at, Math.max(at, end))
+    if (rest.trim() !== '') out = subtract(out, items.at(kept === -1 ? -1 : kept - 1)!)
+    else if (kept === -1) out = mergeSpans([...out, { from: a.from, to: b.to }])
+  }
   return out
 }
 
@@ -383,6 +412,8 @@ function planJoinLines(state: EditorState, parse: VisualDoc, forward: boolean, p
     if (marker) return 'nothing'
     const indent = /^\s*/.exec(next.text)![0].length
     const item = parse.nodes.find((n) => n.kind === 'item' && n.from === next.from + indent)
+    // The first item cannot move up into \begin{itemize}.
+    if (item && markerLine(state, parse, line.number)) return 'nothing'
     if (item && !blank) return edit(line.to, item.to, { anchor: cursor })
     if (!crossed && !indent) return null
     return edit(line.to, next.from + indent, { anchor: cursor })

@@ -224,3 +224,21 @@ test('Enter in the code editor only continues finished items', () => {
   assert.equal(run('\\section{Intro¦}'), null)
   assert.equal(run(list('\\item $x¦$')), null)
 })
+
+test('commands leave \\par and commands around text in one piece', () => {
+  check((s) => formatSpec(s, 'textbf'), [
+    ['¦{\\centering Research Associate\\par}¦', '{\\centering \\textbf{¦Research Associate¦}\\par}'],
+    ['¦One\\par Two\\par¦', null]
+  ])
+  check((s) => headingSpec(s, 'section'), [
+    ['{\\centering\\large Res¦earch\\par}', '\\section{\\centering\\large Research¦}'],
+    ['One\\par T¦wo', null]
+  ])
+  check((s) => mathSpec(s, true), [['a \\underline{b¦c} d', 'a \\underline{bc}\n\\[ ¦ \\]\n d']])
+})
+
+test('nothing is inserted between the start of a list and its first item', () => {
+  const doc = '\\begin{itemize}\n¦  \\item One\n\\end{itemize}'
+  check((s) => mathSpec(s, false), [[doc, '\\begin{itemize}\n  \\item \\(¦\\)One\n\\end{itemize}']])
+  check((s) => listSpec(s, 'enumerate'), [['A \\textbf{b¦} % note\n\\begin{itemize}¦\n  \\item One\n\\end{itemize}', 'A \\textbf{b} % note\n\\begin{itemize}\n  \\item One\n\\begin{enumerate}\n  \\item ¦\n\\end{enumerate}\n\\end{itemize}']])
+})

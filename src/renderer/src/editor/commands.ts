@@ -38,6 +38,8 @@ const isBarrier = (n: VNode) => BARRIERS.has(n.kind) || (n.kind === 'macro' && n
 /** What separates the cells of a table, and the ends of the table itself. Other escapes match so that \& is not taken for &. */
 const TABLE_MARKUP = /\\(?:begin|end)\s*\{[^}]*\}(?:\s*\[[^\]]*\]|\s*\{(?:[^{}]|\{[^{}]*\})*\})*|\\\\(?:\s*\[[^\]]*\])?|\\(?:hline|cline|toprule|midrule|bottomrule|cmidrule)\b(?:\([^)]*\))?(?:\{[^}]*\})?|\\[\s\S]|&/g
 
+const PAR = /\\par(?![A-Za-z@])/
+
 /** `{...}` groups between two positions, with the command they belong to. */
 function braceGroups(text: string, from: number, to: number): { open: number; close: number; start: number }[] {
   const out: { open: number; close: number; start: number }[] = []
@@ -195,6 +197,17 @@ function planFormat(state: EditorState, parse: VisualDoc, cmd: string, range: Sp
       if (part.to > part.from) parts.push(part)
     }
     at = Math.max(at, b.to)
+  }
+  // \par ends a paragraph, which cannot happen inside \textbf{...}: go into a group such as {\centering ... \par}.
+  for (let i = parts.length - 1; i >= 0; i--) {
+    let p = parts[i]
+    if (!PAR.test(slice(p.from, p.to))) continue
+    const group = groups.find((g) => g.open === p.from && g.start === g.open && g.close + 1 === p.to)
+    // Behind the group's own \centering and sizes, which must last until the \par.
+    const styled = group && parse.nodes.find((n) => n.kind === 'styled' && n.from === group.open)
+    if (group) p = trim({ from: styled && 'contentFrom' in styled ? styled.contentFrom : group.open + 1, to: group.close })
+    if (group && p.from < p.to && !PAR.test(slice(p.from, p.to))) parts[i] = p
+    else parts.splice(i, 1)
   }
   if (!parts.length) return null
 
@@ -354,6 +367,14 @@ export function headingSpec(state: EditorState, cmd: string): TransactionSpec | 
     if (to <= from) continue
     const source = state.sliceDoc(from, to)
     if (groupEnd(`{${source}}`, 0) !== source.length + 2) continue
+    if (PAR.test(source)) {
+      // {\centering\large Title\par} keeps its look, but a heading cannot contain the \par.
+      const end = /\\par\s*\}$/.exec(source)
+      if (!end || source[0] !== '{' || groupEnd(source, 0) !== source.length || PAR.test(source.slice(0, end.index))) continue
+      changes.push({ from, to: from + 1, insert: `\\${cmd}{` }, { from: from + end.index, to: from + source.length, insert: '}' })
+      select = (map) => ({ from: map(from + end.index, -1), to: map(from + end.index, -1) })
+      continue
+    }
     changes.push({ from, insert: `\\${cmd}{` }, { from: to, to: to + /^(?:\s*\\\\(?:\[[^\]]*\])?)*/.exec(state.sliceDoc(to, line.to))![0].length, insert: '}' })
     select = (map) => ({ from: map(to, -1), to: map(to, -1) })
   }
@@ -409,7 +430,7 @@ export function listSpec(state: EditorState, kind: 'itemize' | 'enumerate'): Tra
   const open = `${indent}\\begin{${kind}}\n${indent}  \\item `
   if (!plain) {
     // Not something that can be made into items: add an empty list below it instead.
-    const at = doc.lineAt(outsideBlocks(parse, sel.to)).to
+    const at = doc.lineAt(intoItem(parse, outsideBlocks(parse, outsideMarkup(state, parse, sel.to)))).to
     return { changes: { from: at, insert: `\n${open}\n${indent}\\end{${kind}}` }, selection: { anchor: at + 1 + open.length } }
   }
   // Paragraphs separated by blank lines become one item each; otherwise every line does.
@@ -512,14 +533,23 @@ function outsideMarkup(state: EditorState, parse: VisualDoc, pos: number): numbe
   return out
 }
 
-/** Moves a position out of tables, figures and equations, which cannot hold another block. */
+/** Moves a position out of tables, figures, equations and commands around text, which cannot hold another block. */
 function outsideBlocks(parse: VisualDoc, pos: number): number {
   let out = pos
   for (const n of parse.nodes) {
     if (n.from > out) break
-    if ((n.kind === 'float' || n.kind === 'table' || n.kind === 'math') && n.from < out && n.to > out) out = n.to
+    const closed = n.kind === 'float' || n.kind === 'table' || n.kind === 'math' || (n.kind !== 'styled' && 'contentFrom' in n)
+    if (closed && n.from < out && n.to > out) out = n.to
   }
   return out
+}
+
+/** Moves a position between \begin{itemize} and the first \item into that item; anything before it is an error. */
+function intoItem(parse: VisualDoc, pos: number): number {
+  const mark = parse.nodes.findLast((n) => n.from < pos && (n.kind === 'begin' || n.kind === 'end' || n.kind === 'item'))
+  if (mark?.kind !== 'begin' || !mark.list) return pos
+  const next = parse.nodes.find((n) => n.from >= mark.to && (n.kind === 'begin' || n.kind === 'end' || n.kind === 'item'))
+  return next?.kind === 'item' ? next.to : pos
 }
 
 const STANDARD_CLASS = /^(?:(?:ext)?(?:article|report|book|letter)|memoir|scr(?:artcl|reprt|book|lttr2))$/
@@ -572,8 +602,8 @@ function bodyRange(state: EditorState, parse: VisualDoc, range: Span, block: boo
   const empty = range.from === range.to
   const to = bodyPosition(state, parse, empty ? outsideMarkup(state, parse, range.to) : range.to)
   const from = empty ? to : Math.min(bodyPosition(state, parse, range.from), to)
-  const out = block ? outsideBlocks(parse, to) : to
-  return out === to ? { from, to } : { from: out, to: out }
+  const out = intoItem(parse, block ? outsideBlocks(parse, to) : to)
+  return out === to || !(empty || block) ? { from, to } : { from: out, to: out }
 }
 
 export function insertMath(view: EditorView, display: boolean): void {

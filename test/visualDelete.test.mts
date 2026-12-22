@@ -201,3 +201,30 @@ test('headings, bullets, comments and environments at line edges', () => {
   ]
   for (const [before, key, after] of cases) assert.equal(press(before, key), after, `${key}: ${JSON.stringify(before)}`)
 })
+
+test('a list never stays behind without items', () => {
+  const list = (body: string) => `One\n\\begin{itemize}\n${body}\n\\end{itemize}\nTwo`
+  const inner = '  \\begin{enumerate}\n    \\item Inner\n  \\end{enumerate}'
+  for (const doc of [
+    list('  \\item A¦\n' + inner.replace('Inner', 'Inner¦')),
+    list('  \\item A\n¦' + inner.replace('Inner', 'Inner¦')),
+    list('¦  \\item A\n  \\item B¦'),
+    list('¦  \\item A\n  \\item B').replace('Two', 'Tw¦o'),
+    list('¦  \\item A\n  \\item B¦ and more')
+  ]) {
+    const after = press(PRE + doc + END, 'Backspace')
+    for (const [, body] of after.matchAll(/\\begin\{(?:itemize|enumerate)\}([\s\S]*?)\\end/g)) assert.match(body, /\\item/, `${doc}\n→\n${after}`)
+    assert.equal(after.match(/\\begin\{/g)!.length, after.match(/\\end\{/g)!.length, after)
+  }
+})
+
+test('Delete at the end of \\begin{itemize} keeps the first item', () => {
+  const doc = `${PRE}\\begin{itemize}¦\n  \\item One\n\\end{itemize}${END}`
+  for (const key of ['Delete', 'Alt-Delete']) assert.equal(press(doc, key), doc, key)
+})
+
+test('text that stays in a list keeps its bullet', () => {
+  const inner = '  \\begin{enumerate}\n    \\item Inner\n  \\end{enumerate}\n\\end{itemize}'
+  const doc = `${PRE}\\beg¦in{itemize}\n  \\item One\n  \\item Two ¦words\n${inner}${END}`
+  assert.equal(press(doc, 'Backspace'), `${PRE}\\begin{itemize}¦\\item words\n${inner}${END}`)
+})

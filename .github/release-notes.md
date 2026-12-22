@@ -8,7 +8,7 @@
 - **Better PDF view.** Every document remembers its page and zoom, search finds words with umlauts and across line breaks, and there is a Back button after following a link.
 - **Undoing a file's changes moves the current version to the Trash,** so you can get it back.
 - **Safer with downloaded projects.** Underleaf asks before running a project's own build scripts.
-- **A much better Visual Editor for CVs and letters.** They now look a lot closer to the finished page.
+- **A much better Visual Editor for CVs and letters.** They now look a lot closer to the finished page. Enter continues lists, deleting never leaves half a command behind, and long documents stay quick.
 
 Also new since 0.4.0:
 

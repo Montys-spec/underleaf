@@ -9,8 +9,11 @@ with your own TeX installation. No account, no subscription, your files stay whe
   bold/italic, lists, math (KaTeX), figures (PNG, JPG, SVG and PDF), tables, citations and
   cross-references render in place, while the file stays plain LaTeX. Letters and CVs read like the
   page too: font groups such as `{\bfseries\large Name}` show bold and large, spacing commands
-  (`\vspace`, `\\`, `\par`) disappear, `\hfill` right-aligns a line and comments become quiet notes.
-  Click anything to edit its source. A formatting toolbar inserts headings, lists, math, links, references, figures and tables.
+  (`\vspace`, `\\`, `\par`) disappear, `\hfill` right-aligns dates, simple commands of your own are
+  drawn as they print, and comments become quiet notes.
+  Click anything to edit its source. Enter continues a list, and deleting text never leaves half a
+  command behind. A formatting toolbar inserts headings, lists, math, links, references, figures and
+  tables.
 - **Projects are folders.** Open any folder, or start from a template: article, paper with
   bibliography, thesis with chapters, Beamer slides, problem set, letter.
 - **Compile like Overleaf.** `latexmk` with pdfLaTeX, XeLaTeX or LuaLaTeX; Underleaf picks the
