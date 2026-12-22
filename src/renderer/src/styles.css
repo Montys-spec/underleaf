@@ -2323,6 +2323,15 @@ code {
 
 /* ---- Conflict banner ---------------------------------------------------------------------- */
 
+.pdf-outdated {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--warning-soft);
+  color: var(--text);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .conflict-banner {
   display: flex;
   align-items: center;

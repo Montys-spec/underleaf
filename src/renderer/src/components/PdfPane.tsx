@@ -114,8 +114,11 @@ export const PdfPane = memo(function PdfPane(props: Props) {
     if (props.syncRequest) void rendererRef.current?.showBoxes(props.syncRequest.boxes)
   }, [props.syncRequest])
 
+  // Each request opens the search once; later builds must not take the focus from the editor again.
+  const handledSearch = useRef(0)
   useEffect(() => {
-    if (props.pdfSearchSeq > 0 && pdfUrl && !showLogs) {
+    if (props.pdfSearchSeq > handledSearch.current && pdfUrl && !showLogs) {
+      handledSearch.current = props.pdfSearchSeq
       setSearchOpen(true)
       requestAnimationFrame(() => {
         searchInputRef.current?.focus()
@@ -240,6 +243,11 @@ export const PdfPane = memo(function PdfPane(props: Props) {
         <div className="spacer" />
         {!showLogs && pdfUrl && (
           <div className="zoom-controls">
+            {result?.pdfOutdated && (
+              <span className="pdf-outdated" title="The latest build failed, so this is the PDF from the last one that worked">
+                Outdated
+              </span>
+            )}
             {pageInfo.total > 0 && (
               <div className="pdf-page-nav" title="Click to jump to a page">
                 {editingPage ? (

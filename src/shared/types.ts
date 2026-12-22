@@ -87,8 +87,14 @@ export interface TrustGrant {
 
 export interface CompileResult {
   status: 'success' | 'failure' | 'cancelled'
-  /** True when a PDF exists after this run (it may still contain errors). */
+  /** True when this run made a PDF (it may still contain errors). */
   hasPdf: boolean
+  /** True when this run made none, but the PDF of an earlier build can still be shown. */
+  pdfOutdated?: boolean
+  /** True when no LaTeX installation was found. */
+  missingTex?: boolean
+  /** Project files the build read, relative to the project root. */
+  inputs?: string[]
   pdfPath?: string
   entries: LogEntry[]
   rawLog: string
@@ -222,7 +228,7 @@ export interface LspOptions {
 
 export type ThemePreference = 'system' | 'light' | 'dark'
 
-export type FsChangeEvent = { kind: 'tree' } | { kind: 'file'; path: string }
+export type FsChangeEvent = { kind: 'tree'; paths: string[] } | { kind: 'file'; path: string }
 
 export interface UnderleafApi {
   getRecentProjects(): Promise<RecentProject[]>
@@ -264,7 +270,7 @@ export interface UnderleafApi {
   openPdfExternally(): Promise<void>
   exportPdf(): Promise<string | null>
   /** Atomically copies the compiled PDF next to its `.tex` source file on demand. */
-  savePdfNow(): Promise<{ path: string }>
+  savePdfNow(): Promise<{ path: string; outdated: boolean }>
   syncForward(file: string, line: number, column: number): Promise<SyncTexBox[]>
   syncInverse(page: number, x: number, y: number): Promise<SyncTexSource | null>
   onCompileStage(cb: (stage: CompileStageEvent) => void): () => void

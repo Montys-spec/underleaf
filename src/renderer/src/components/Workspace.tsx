@@ -14,7 +14,7 @@ import type {
   ProjectSymbols
 } from '@shared/types'
 import { fallbackSource, snippetSource } from '../editor/completions'
-import { EditorManager, LATEX_EXT } from '../editor/manager'
+import { BIB_EXT, EditorManager, LATEX_EXT } from '../editor/manager'
 import { forgetWord, ignoreWord, misspelledWordAt, proseSample } from '../editor/spell'
 import type { ImageSource } from '../editor/visual/widgets'
 import { TexlabClient } from '../lsp/texlab'
@@ -107,6 +107,11 @@ function treeHas(nodes: FileNode[], path: string): boolean {
   return false
 }
 
+/** Whether editing this file can change the PDF; notes and other loose files should not start a build. */
+function affectsBuild(path: string, last: CompileResult | null): boolean {
+  return LATEX_EXT.test(path) || BIB_EXT.test(path) || !last?.inputs || last.inputs.includes(path)
+}
+
 export function Workspace({ initial, onLeave }: Props) {
   const [info, setInfo] = useState(initial)
   const [tabs, setTabs] = useState<string[]>([])
@@ -146,7 +151,11 @@ export function Workspace({ initial, onLeave }: Props) {
 
   const bodyRef = useRef<HTMLDivElement>(null)
   const compilingRef = useRef(false)
-  const pendingCompile = useRef(false)
+  /** A build asked for while another one was running. */
+  const pendingCompile = useRef<{ auto: boolean } | null>(null)
+  const compileEnded = useRef(0)
+  /** The logs were opened by a failed build, so the next PDF closes them again. */
+  const autoLogs = useRef(false)
   const autosaveTimer = useRef<number | undefined>(undefined)
   const autocompileTimer = useRef<number | undefined>(undefined)
   const outlineTimer = useRef<number | undefined>(undefined)
@@ -406,10 +415,11 @@ export function Workspace({ initial, onLeave }: Props) {
     [manager, saveAll]
   )
 
-  const compile = useCallback(async () => {
+  /** Builds the document. Automatic builds never cover the PDF with the logs while the user types. */
+  const compile = useCallback(async ({ auto = false } = {}) => {
     window.clearTimeout(autocompileTimer.current)
     if (compilingRef.current) {
-      pendingCompile.current = true
+      pendingCompile.current = { auto: auto && (pendingCompile.current?.auto ?? true) }
       return
     }
     compilingRef.current = true
@@ -422,22 +432,26 @@ export function Workspace({ initial, onLeave }: Props) {
       errorCursorRef.current = -1
       setResult(res)
       manager.applyCompileDiagnostics(res.entries)
-      if (res.hasPdf) {
-        setPdfUrl(await api.getPdfUrl())
-      } else if (res.status !== 'cancelled') {
-        setPdfUrl(null)
+      if (res.status === 'cancelled') return
+      // After a failed build this is the last PDF that worked, with the same URL as before.
+      setPdfUrl(res.hasPdf || res.pdfOutdated ? await api.getPdfUrl() : null)
+      if (res.hasPdf && autoLogs.current) {
+        autoLogs.current = false
+        setShowLogs(false)
+      } else if (!res.hasPdf && !(auto && res.pdfOutdated)) {
+        autoLogs.current = true
         setShowLogs(true)
       }
     } catch (err) {
       showError(err)
     } finally {
       compilingRef.current = false
+      compileEnded.current = Date.now()
       setCompiling(false)
       setCompileStage(null)
-      if (pendingCompile.current) {
-        pendingCompile.current = false
-        void compile()
-      }
+      const next = pendingCompile.current
+      pendingCompile.current = null
+      if (next) void compile(next)
     }
   }, [manager, saveAll, showError])
 
@@ -873,15 +887,31 @@ export function Workspace({ initial, onLeave }: Props) {
     setMenu({ x, y, items })
   }
 
+  const scheduleAutocompile = useCallback(() => {
+    if (!getPrefs().autoCompile) return
+    window.clearTimeout(autocompileTimer.current)
+    autocompileTimer.current = window.setTimeout(() => void compile({ auto: true }), AUTOCOMPILE_MS)
+  }, [compile])
+
+  const stopCompile = useCallback(() => {
+    // Also forget builds that typing has queued up, or stopping would only start the next one.
+    pendingCompile.current = null
+    window.clearTimeout(autocompileTimer.current)
+    void api.stopCompile()
+  }, [])
+
+  const toggleLogs = useCallback(() => {
+    autoLogs.current = false
+    setShowLogs((v) => !v)
+  }, [])
+
   actions.current = {
     compile: () => void compile(),
     scheduleAutosave: () => {
       window.clearTimeout(autosaveTimer.current)
       autosaveTimer.current = window.setTimeout(() => void saveAll(), AUTOSAVE_MS)
-      if (getPrefs().autoCompile) {
-        window.clearTimeout(autocompileTimer.current)
-        autocompileTimer.current = window.setTimeout(() => void compile(), AUTOCOMPILE_MS)
-      }
+      const path = activeRef.current
+      if (path && affectsBuild(path, resultRef.current)) scheduleAutocompile()
     },
     syncToPdf: () => void syncToPdf(),
     contextMenu: (pos, x, y) => void editorContextMenu(pos, x, y),
@@ -933,8 +963,9 @@ export function Workspace({ initial, onLeave }: Props) {
       for (const t of toOpen) await openFile(t)
       const first = activeSaved && toOpen.includes(activeSaved) ? activeSaved : toOpen[0]
       if (first) await openFile(first)
+      // After the tabs, so the document that was open last is the one that gets built.
+      void compile()
     })()
-    void compile()
 
     const unsubStage = api.onCompileStage((e) => setCompileStage(e.stage))
 
@@ -1071,6 +1102,10 @@ export function Workspace({ initial, onLeave }: Props) {
     () =>
       api.onFsChange(async (e) => {
         clearImageCache()
+        // Figures or chapters changed by another program. Changes made by the build itself don't count.
+        const changed = e.kind === 'file' ? [e.path] : e.paths
+        const builtJustNow = compilingRef.current || Date.now() - compileEnded.current < 1000
+        if (!builtJustNow && changed.some((p) => resultRef.current?.inputs?.includes(p) || BIB_EXT.test(p))) scheduleAutocompile()
         const handleDiskFile = async (path: string) => {
           if (!manager.has(path)) return
           const content = await api.readFile(path).catch(() => null)
@@ -1102,7 +1137,7 @@ export function Workspace({ initial, onLeave }: Props) {
         }
         if (gone.length) await closeTabs(gone, { save: false })
       }),
-    [clearImageCache, closeTabs, manager, markConflict, refresh, refreshPreamble, refreshProjectOutline, refreshSymbols]
+    [clearImageCache, closeTabs, manager, markConflict, refresh, refreshPreamble, refreshProjectOutline, refreshSymbols, scheduleAutocompile]
   )
 
   const exportPdf = useCallback(async () => {
@@ -1116,8 +1151,8 @@ export function Workspace({ initial, onLeave }: Props) {
 
   const savePdfNow = useCallback(async () => {
     try {
-      const { path: saved } = await api.savePdfNow()
-      notify(`Saved ${saved}`)
+      const { path: saved, outdated } = await api.savePdfNow()
+      notify(outdated ? `Saved ${saved} from the last build that worked.` : `Saved ${saved}`)
       void refresh()
       setGitRefresh((n) => n + 1)
     } catch (err) {
@@ -1180,7 +1215,7 @@ export function Workspace({ initial, onLeave }: Props) {
             setSettingsOpen(true)
             break
           case 'toggle-logs':
-            setShowLogs((v) => !v)
+            toggleLogs()
             break
           case 'toggle-outline':
             setSidebarVisible(true)
@@ -1224,7 +1259,7 @@ export function Workspace({ initial, onLeave }: Props) {
             break
         }
       }),
-    [active, closeTabs, compile, exportPdf, jumpNextError, leave, newFile, saveAll, setEditorMode, syncToPdf]
+    [active, closeTabs, compile, exportPdf, jumpNextError, leave, newFile, saveAll, setEditorMode, syncToPdf, toggleLogs]
   )
 
   // Window keyboard shortcuts: tab cycling (Ctrl+Tab, Cmd+Shift+[/]) & Alt+V visual toggle.
@@ -1507,11 +1542,11 @@ export function Workspace({ initial, onLeave }: Props) {
           pdfSearchSeq={pdfSearchSeq}
           draftMode={Boolean(info.settings.draftMode)}
           onCompile={() => void compile()}
-          onStop={() => void api.stopCompile()}
+          onStop={stopCompile}
           onClearCache={() => void clearCache()}
           onOpenSettings={() => setSettingsOpen(true)}
           onSavePdfNow={() => void savePdfNow()}
-          onToggleLogs={() => setShowLogs((v) => !v)}
+          onToggleLogs={toggleLogs}
           onJump={jumpTo}
           onOpenExternal={() => void api.openPdfExternally().catch(showError)}
           onSyncToPdf={() => void syncToPdf()}
@@ -1531,7 +1566,7 @@ export function Workspace({ initial, onLeave }: Props) {
         result={result}
         onOpenWordCount={() => void saveAll().then(() => setWordCountOpen(true))}
         onOpenSettings={() => setSettingsOpen(true)}
-        onToggleLogs={() => setShowLogs((v) => !v)}
+        onToggleLogs={toggleLogs}
         onSetSpellLanguage={handleSetSpellLanguage}
       />
 

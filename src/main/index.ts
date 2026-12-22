@@ -3,7 +3,7 @@ import { promises as fs, existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { LspOptions, MenuCommand, ProjectInfo, ProjectSettings, RecentProject, SearchOptions, ThemePreference, TrustGrant } from '@shared/types'
-import { CompileRunner } from './compiler'
+import { CompileRunner, previewPdfPath } from './compiler'
 import { gitCommit, gitDiff, gitDiscard, gitIgnorePattern, gitInit, gitPull, gitPush, gitStage, gitStatus, gitUnstage } from './git'
 import { TexlabBridge } from './lsp'
 import { atomicCopyFile, atomicWriteFile, Project } from './project'
@@ -105,6 +105,8 @@ async function openProject(root: string): Promise<ProjectInfo> {
 
 /** The document the last compile built; the preview, SyncTeX and export use its PDF. */
 let builtFile: string | undefined
+/** Whether that PDF is from before the latest build, which failed. */
+let pdfOutdated = false
 
 function activeBuiltFile(p: Project): string {
   return builtFile ?? p.settings.mainFile
@@ -112,8 +114,7 @@ function activeBuiltFile(p: Project): string {
 
 function pdfPath(p: Project): string {
   const file = activeBuiltFile(p)
-  const job = path.basename(file, path.extname(file))
-  return path.join(p.buildDirFor(file), `${job}.pdf`)
+  return previewPdfPath(p.buildDirFor(file), file)
 }
 
 function mainDirPath(p: Project): string {
@@ -367,8 +368,9 @@ function registerIpc(): void {
     )
     // The project may have been switched while this was running.
     if (res.status !== 'cancelled' && project === p) {
+      if (res.hasPdf || builtFile !== res.mainFile) pdfVersion++
       builtFile = res.mainFile
-      pdfVersion++
+      pdfOutdated = Boolean(res.pdfOutdated)
       texlab.updateAuxDir(p.buildDirFor(res.mainFile))
     }
     return res
@@ -418,7 +420,7 @@ function registerIpc(): void {
     p.markOwnWrite(destRel)
     await atomicCopyFile(src, destAbs)
     p.markOwnWrite(destRel)
-    return { path: destRel }
+    return { path: destRel, outdated: pdfOutdated }
   })
   ipcMain.handle('synctex:forward', (_e, rel: string, line: number, column: number) => {
     const p = requireProject()

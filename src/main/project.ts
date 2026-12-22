@@ -332,6 +332,7 @@ export class Project {
   }
 
   watch(onChange: (e: FsChangeEvent) => void): void {
+    const renamed = new Set<string>()
     try {
       this.watcher = watch(this.root, { recursive: true }, (event, filename) => {
         if (!filename) return
@@ -342,6 +343,7 @@ export class Project {
         if (top === META_DIR || top === '.git' || top === 'node_modules') return
         const own = this.isOwnWrite(rel)
         const key = own ? `own:${rel}` : event === 'rename' ? '__tree__' : rel
+        if (key === '__tree__') renamed.add(rel)
         clearTimeout(this.debounce.get(key))
         this.debounce.set(
           key,
@@ -352,7 +354,8 @@ export class Project {
               return
             }
             if (event === 'rename') {
-              onChange({ kind: 'tree' })
+              onChange({ kind: 'tree', paths: [...renamed] })
+              renamed.clear()
               return
             }
             onChange({ kind: 'file', path: rel })

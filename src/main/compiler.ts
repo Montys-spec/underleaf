@@ -4,7 +4,7 @@ import path from 'node:path'
 import { latexmkEntries, parseLatexLog } from '../shared/logParser.ts'
 import { compileHints, extractPreambleInfo } from '../shared/texScan.ts'
 import type { BuildScript, CompileResult, CompileStageEvent, ProjectSettings, ResolvedCompiler } from '../shared/types.ts'
-import { atomicCopyFile, mapLimit, type Project } from './project.ts'
+import { atomicCopyFile, mapLimit, META_DIR, type Project } from './project.ts'
 import { readTextFile } from './textFile.ts'
 import { TOOL_ENV } from './tools.ts'
 import { projectBuildScript, withoutProjectScript } from './trust.ts'
@@ -41,6 +41,39 @@ export function parseCompileStage(chunk: string): CompileStageEvent | null {
     if (/^Running 'makeindex\b/i.test(line)) return { stage: 'MakeIndex' }
   }
   return null
+}
+
+/**
+ * Where the finished PDF of a document is kept. TeX writes its own output in place and deletes it
+ * after a fatal error, so viewing, saving and SyncTeX use this copy of the last complete build.
+ */
+export function previewPdfPath(outDir: string, mainFile: string): string {
+  return path.join(outDir, '.preview', `${path.basename(mainFile, path.extname(mainFile))}.pdf`)
+}
+
+async function updatePreview(pdfPath: string, preview: string): Promise<void> {
+  await fs.mkdir(path.dirname(preview), { recursive: true })
+  await atomicCopyFile(pdfPath, preview)
+  const synctex = (pdf: string) => pdf.replace(/\.pdf$/, '.synctex.gz')
+  await atomicCopyFile(synctex(pdfPath), synctex(preview)).catch(() => {})
+}
+
+/** Project files listed in TeX's record of everything it read (`.fls`). */
+export function parseRecorder(fls: string, root: string): string[] {
+  const cwd = /^PWD (.*)$/m.exec(fls)?.[1] ?? root
+  const files = new Set<string>()
+  for (const m of fls.matchAll(/^INPUT (.*)$/gm)) {
+    const rel = path.relative(root, path.resolve(cwd, m[1])).split(path.sep).join('/')
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.startsWith(`${META_DIR}/`)) files.add(rel)
+  }
+  return [...files]
+}
+
+/** Says why a build failed when TeX itself reported no error. */
+function unexplainedFailure(timedOut: boolean, rawLog: string): string {
+  if (timedOut) return `Stopped after ${TIMEOUT_MS / 60_000} minutes. The document probably contains an endless loop.`
+  if (/^No pages of output/m.test(rawLog)) return 'The document is empty: there is nothing to print between \\begin{document} and \\end{document} yet.'
+  return 'LaTeX stopped without saying why. The raw logs below may show the reason; “Recompile from scratch” often helps.'
 }
 
 function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
@@ -87,8 +120,9 @@ export class CompileRunner {
     /** Whether the project's own latexmkrc may run. */
     trusts: (script: BuildScript) => Promise<boolean> = async () => false
   ): Promise<CompileResult> {
-    await this.stopAndWait()
+    // Claimed before anything is awaited, so a stop right after this call is not missed.
     const run = ++this.generation
+    await this.endChild()
     const isCancelled = () => run !== this.generation
     const started = Date.now()
     const { mainFile, compiler } = await resolveTarget(project, activeFile)
@@ -116,6 +150,12 @@ export class CompileRunner {
     const blockedScript = script && !(await trusts(script)) ? script : undefined
     const args = latexmkArgs(project.settings, compiler, outDir, path.basename(mainAbs))
     if (blockedScript) args.unshift(...(await withoutProjectScript()))
+    // After a draft, latexmk believes everything is up to date although references are still missing.
+    const draftMarker = path.join(outDir, '.draft')
+    const draft = Boolean(project.settings.draftMode)
+    const afterDraft = !draft && (await fs.access(draftMarker).then(() => true, () => false))
+    if (afterDraft) args.unshift('-g')
+    if (draft) await fs.writeFile(draftMarker, '')
 
     const env = {
       ...TOOL_ENV,
@@ -150,6 +190,8 @@ export class CompileRunner {
     if (isCancelled()) return { ...failure(started, mainFile, compiler, 'Cancelled'), status: 'cancelled', entries: [] }
 
     let exitCode: number | null = null
+    let timedOut = false
+    let missingTex = false
     let resolveExit!: () => void
     this.exitPromise = new Promise<void>((r) => {
       resolveExit = r
@@ -160,6 +202,7 @@ export class CompileRunner {
       this.child = child
       let killTimer: NodeJS.Timeout | undefined
       const timer = setTimeout(() => {
+        timedOut = true
         killProcessGroup(child, 'SIGTERM')
         killTimer = setTimeout(() => killProcessGroup(child, 'SIGKILL'), KILL_GRACE_MS)
       }, TIMEOUT_MS)
@@ -168,6 +211,7 @@ export class CompileRunner {
       child.on('error', (err) => {
         appendOutput(`\n${err.message}`)
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          missingTex = true
           appendOutput('\nlatexmk was not found. Install MacTeX from https://tug.org/mactex/.')
         }
       })
@@ -186,14 +230,23 @@ export class CompileRunner {
     const rawLog = await fs.readFile(logPath, 'utf8').catch(() => '')
     const parseOpts = { root: project.root, mainDir: project.relative(path.dirname(mainAbs)) }
     const entries = parseLatexLog(rawLog, parseOpts)
-    entries.push(...latexmkEntries(output, parseOpts))
-    const hasPdf = await fs
-      .access(pdfPath)
-      .then(() => true)
-      .catch(() => false)
+    // A draft stops after one pass on purpose, which latexmk reports as a failure.
+    if (!draft) entries.push(...latexmkEntries(output, parseOpts))
+    const cancelled = isCancelled()
+    const preview = previewPdfPath(outDir, mainFile)
+    const exists = (file: string) => fs.access(file).then(() => true, () => false)
+    // After a fatal error the file on disk, if any, belongs to an earlier build.
+    const hasPdf = !missingTex && !/^(?:!  ==> Fatal error occurred|No pages of output)/m.test(rawLog) && (await exists(pdfPath))
+    if (hasPdf && !cancelled) await updatePreview(pdfPath, preview)
 
+    if (missingTex) {
+      entries.push({ level: 'error', message: 'LaTeX is not installed. Underleaf needs MacTeX, which is free, to make PDFs.' })
+    }
     const hasErrors = entries.some((e) => e.level === 'error')
-    const status = isCancelled() ? 'cancelled' : exitCode === 0 && !hasErrors ? 'success' : 'failure'
+    const status = cancelled ? 'cancelled' : (draft ? hasPdf : exitCode === 0) && !hasErrors ? 'success' : 'failure'
+    if (status === 'failure' && !hasErrors) entries.push({ level: 'error', message: unexplainedFailure(timedOut, rawLog) })
+    if (afterDraft && status !== 'cancelled') await fs.rm(draftMarker, { force: true })
+    const fls = await fs.readFile(path.join(outDir, `${jobname}.fls`), 'utf8').catch(() => '')
     // Keep a copy beside the source, like a normal LaTeX setup. Only clean builds overwrite it,
     // so a broken compile never replaces the last good PDF.
     let savedPdf: string | undefined
@@ -202,7 +255,7 @@ export class CompileRunner {
       const targetRel = project.relative(target)
       try {
         project.markOwnWrite(targetRel)
-        await atomicCopyFile(pdfPath, target)
+        await atomicCopyFile(preview, target)
         project.markOwnWrite(targetRel)
         savedPdf = targetRel
       } catch (err) {
@@ -212,7 +265,10 @@ export class CompileRunner {
     return {
       status,
       hasPdf,
-      pdfPath: hasPdf ? pdfPath : undefined,
+      pdfPath: hasPdf ? preview : undefined,
+      pdfOutdated: !hasPdf && (await exists(preview)),
+      missingTex,
+      inputs: parseRecorder(fls, project.root),
       entries,
       rawLog,
       output,
@@ -226,6 +282,15 @@ export class CompileRunner {
 
   stop(): void {
     this.generation++
+    this.killChild()
+  }
+
+  async stopAndWait(): Promise<void> {
+    this.generation++
+    await this.endChild()
+  }
+
+  private killChild(): void {
     const child = this.child
     if (!child) return
     killProcessGroup(child, 'SIGTERM')
@@ -235,9 +300,9 @@ export class CompileRunner {
     child.once('close', () => clearTimeout(force))
   }
 
-  async stopAndWait(): Promise<void> {
+  private async endChild(): Promise<void> {
     const wait = this.exitPromise
-    this.stop()
+    this.killChild()
     if (wait) await wait
   }
 }
