@@ -1,0 +1,38 @@
+(./Arbeit (final).tex
+LaTeX2e <2025-11-01>
+L3 programming layer <2026-01-19>
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/article.cls
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/size10.clo
+)
+) (/usr/local/texlive/2026/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def
+) (.underleaf/build/Arbeit_final_-c0ad3b1e/Arbeit (final).aux)
+
+
+
+LaTeX Warning: Reference `no' on page 1 undefined on input line 4.
+
+(./chapters/kapitel eins.tex
+./chapters/kapitel eins.tex:3: Undefined control sequence.
+l.3 \badcmd
+            zwei \ref{nada}
+The control sequence at the end of the top line
+of your error message was never \def'ed. If you have
+misspelled it (e.g., `\hobx'), type `I' and the correct
+spelling (e.g., `I\hbox'). Otherwise just continue,
+and I'll forget about whatever was undefined.
+
+
+LaTeX Warning: Reference `nada' on page 1 undefined on input line 3.
+
+) [1
+
+{/usr/local/texlive/2026/texmf-var/fonts/map/pdftex/updmap/pdftex.map}] (.underleaf/build/Arbeit_final_-c0ad3b1e/Arbeit (final).aux)
+ ***********
+LaTeX2e <2025-11-01>
+L3 programming layer <2026-01-19>
+ ***********
+
+
+LaTeX Warning: There were undefined references.
+
+ ) 

@@ -69,6 +69,8 @@ export interface LogEntry {
   line?: number
   /** Extra context lines from the log, e.g. the `l.12 ...` excerpt. */
   context?: string
+  /** One plain sentence on what the message means and what to do about it. */
+  hint?: string
 }
 
 /** A latexmk configuration file that belongs to the project; it is a program latexmk runs. */

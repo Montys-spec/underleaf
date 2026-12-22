@@ -1,0 +1,48 @@
+(./main.tex
+LaTeX2e <2025-11-01>
+L3 programming layer <2026-01-19>
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/article.cls
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/size10.clo
+)
+) (/usr/local/texlive/2026/texmf-dist/tex/latex/graphics/graphicx.sty
+ (/usr/local/texlive/2026/texmf-dist/tex/latex/graphics/keyval.sty
+) (/usr/local/texlive/2026/texmf-dist/tex/latex/graphics/graphics.sty
+ (/usr/local/texlive/2026/texmf-dist/tex/latex/graphics/trig.sty
+) (/usr/local/texlive/2026/texmf-dist/tex/latex/graphics-cfg/graphics.cfg
+)
+ (/usr/local/texlive/2026/texmf-dist/tex/latex/graphics-def/pdftex.def
+))
+) (/usr/local/texlive/2026/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def
+) (.underleaf/build/main-f6709830/main.aux)
+
+ (/usr/local/texlive/2026/texmf-dist/tex/context/base/mkii/supp-pdf.mkii
+[Loading MPS to PDF converter (version 2006.09.02).]
+) (/usr/local/texlive/2026/texmf-dist/tex/latex/epstopdf-pkg/epstopdf-base.sty
+ (/usr/local/texlive/2026/texmf-dist/tex/latex/latexconfig/epstopdf-sys.cfg
+))
+
+LaTeX Warning: File `figures/none.png' not found on input line 4.
+
+
+./main.tex:4: Package pdftex.def Error: File `figures/none.png' not found: using draft setting.
+
+See the pdftex.def package documentation for explanation.
+Type  H <return>  for immediate help.
+ ....def Error: File `\Gin@base .png' not found: using draft setting.
+
+See the pdftex.def package documentation for explanation.
+Type  H <return>  for immediate help\@err@                                                                   
+                                                                                                                                                                                                                                              
+l.4 \includegraphics{figures/none.png}
+                                      
+Try typing  <return>  to proceed.
+If that doesn't work, type  X <return>  to quit.
+
+[1
+
+{/usr/local/texlive/2026/texmf-var/fonts/map/pdftex/updmap/pdftex.map}] (.underleaf/build/main-f6709830/main.aux)
+ ***********
+LaTeX2e <2025-11-01>
+L3 programming layer <2026-01-19>
+ ***********
+ ) 
