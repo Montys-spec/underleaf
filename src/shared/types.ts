@@ -71,6 +71,20 @@ export interface LogEntry {
   context?: string
 }
 
+/** A latexmk configuration file that belongs to the project; it is a program latexmk runs. */
+export interface BuildScript {
+  file: string
+  /** Identifies the exact content, so a changed file has to be allowed again. */
+  hash: string
+}
+
+/** What the user allows for the open project. Hashes name the exact content that was shown. */
+export interface TrustGrant {
+  rc?: string
+  git?: string
+  shellEscape?: boolean
+}
+
 export interface CompileResult {
   status: 'success' | 'failure' | 'cancelled'
   /** True when a PDF exists after this run (it may still contain errors). */
@@ -87,6 +101,8 @@ export interface CompileResult {
   compiler: ResolvedCompiler
   /** Where the PDF was copied next to its source, relative to the project root. */
   savedPdf?: string
+  /** The project's own build script, when it was skipped because it has not been allowed yet. */
+  blockedScript?: BuildScript
 }
 
 export interface SyncTexBox {
@@ -160,6 +176,8 @@ export interface GitStatus {
   hasRemote: boolean
   ahead: number
   behind: number
+  /** Set when the repository brings commands of its own that have not been allowed yet; nothing else is filled in then. */
+  untrusted?: { names: string[]; hash: string }
 }
 
 export interface LabelSymbol {
@@ -233,6 +251,8 @@ export interface UnderleafApi {
   revealInFinder(path: string): Promise<void>
 
   saveSettings(settings: ProjectSettings): Promise<ProjectSettings>
+  /** Allows the open project to run its own build script or git commands. */
+  trustProject(grant: TrustGrant): Promise<void>
   /** Builds `activeFile` if it is a complete document (or names its root), else the main file. */
   compile(activeFile?: string, savePdf?: boolean): Promise<CompileResult>
   stopCompile(): Promise<void>

@@ -27,7 +27,7 @@ import { BINARY_EXT, EditorPane, IMAGE_EXT } from './EditorPane'
 import { EditorToolbar, type EditorMode } from './EditorToolbar'
 import { FileTree, parentDir } from './FileTree'
 import { GitPanel } from './GitPanel'
-import { FilesIcon, GitIcon, HomeIcon, LeafIcon, SearchIcon, SettingsIcon, SidebarIcon, TextIcon } from './icons'
+import { FilesIcon, GitIcon, HomeIcon, LeafIcon, SearchIcon, SettingsIcon, SidebarIcon, TextIcon, WarningIcon } from './icons'
 import { Outline } from './Outline'
 import { PdfPane, type SyncRequest, type ZoomRequest } from './PdfPane'
 import { QuickOpen } from './QuickOpen'
@@ -129,6 +129,8 @@ export function Workspace({ initial, onLeave }: Props) {
   const [quickOpen, setQuickOpen] = useState(false)
   const [diffPath, setDiffPath] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
+  /** A build script whose banner the user closed; it stays skipped. */
+  const [hiddenScript, setHiddenScript] = useState<string | null>(null)
   const [sidebarVisible, setSidebarVisible] = useState(() => load('sidebarVisible', true))
   const [sidebarW, setSidebarW] = useState(() => load('sidebarWidth', 240))
   const [editorFrac, setEditorFrac] = useState(() => load('editorFraction', 0.5))
@@ -611,6 +613,18 @@ export function Workspace({ initial, onLeave }: Props) {
       }
     },
     [info.settings, manager, saveProjectSettings]
+  )
+
+  const allowScript = useCallback(
+    async (hash: string) => {
+      try {
+        await api.trustProject({ rc: hash })
+        void compile()
+      } catch (err) {
+        showError(err)
+      }
+    },
+    [compile, showError]
   )
 
   const clearCache = useCallback(async () => {
@@ -1335,6 +1349,27 @@ export function Workspace({ initial, onLeave }: Props) {
           </span>
         </div>
       </header>
+
+      {result?.blockedScript && result.blockedScript.hash !== hiddenScript && (
+        <div className="conflict-banner trust-banner" role="alert">
+          <WarningIcon size={15} />
+          <span className="conflict-text">
+            This project has its own build script (<b>{result.blockedScript.file}</b>), which can run any program on your Mac. It was skipped.
+            Allow it only if you trust where the project came from.
+          </span>
+          <div className="conflict-actions">
+            <button className="btn btn-small" onClick={() => void openFile(joinPath(parentDir(result.mainFile), result.blockedScript!.file))}>
+              Show script
+            </button>
+            <button className="btn btn-small" onClick={() => setHiddenScript(result.blockedScript!.hash)}>
+              Keep skipping
+            </button>
+            <button className="btn btn-small" onClick={() => void allowScript(result.blockedScript!.hash)}>
+              Allow and recompile
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="workspace-body" ref={bodyRef} style={{ gridTemplateColumns }}>
         {sidebarVisible && (

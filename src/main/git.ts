@@ -4,10 +4,12 @@ import type { GitChange, GitStatus } from '../shared/types.ts'
 import { atomicWriteFile } from './project.ts'
 import { findExecutable, runTool } from './tools.ts'
 
+/** Shows files as they are, without converter programs. */
+const PLAIN_DIFF = ['--no-ext-diff', '--no-textconv']
 const EMPTY_TREE_HASH = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 
 async function runGit(root: string, args: string[], timeout = 30_000) {
-  return runTool('git', ['--literal-pathspecs', '-c', 'core.quotepath=false', ...args], { cwd: root, timeout })
+  return runTool('git', ['--literal-pathspecs', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', ...args], { cwd: root, timeout })
 }
 
 async function git(root: string, args: string[], timeout = 30_000): Promise<string> {
@@ -140,15 +142,15 @@ export async function gitDiff(root: string, file: string): Promise<string> {
   const tracked = await runGit(root, ['ls-files', '--error-unmatch', '--', file])
   if (tracked.code !== 0) {
     // New untracked files have no diff against HEAD; show their whole content as added.
-    const { stdout } = await runGit(root, ['diff', '--no-index', '--', '/dev/null', file])
+    const { stdout } = await runGit(root, ['diff', ...PLAIN_DIFF, '--no-index', '--', '/dev/null', file])
     return stdout
   }
   if (!(await hasHead(root))) {
     // 0-commit repo: diff staged/working file against git's empty tree.
-    const { stdout } = await runGit(root, ['diff', EMPTY_TREE_HASH, '--', file])
+    const { stdout } = await runGit(root, ['diff', ...PLAIN_DIFF, EMPTY_TREE_HASH, '--', file])
     return stdout
   }
-  return git(root, ['diff', 'HEAD', '--', file])
+  return git(root, ['diff', ...PLAIN_DIFF, 'HEAD', '--', file])
 }
 
 export async function gitPush(root: string): Promise<string> {

@@ -29,6 +29,7 @@ const api: UnderleafApi = {
   revealInFinder: (p) => ipcRenderer.invoke('fs:reveal', p),
 
   saveSettings: (s) => ipcRenderer.invoke('project:saveSettings', s),
+  trustProject: (grant) => ipcRenderer.invoke('project:trust', grant),
   compile: (activeFile?: string, savePdf?: boolean) => ipcRenderer.invoke('compile:run', activeFile, savePdf),
   stopCompile: () => ipcRenderer.invoke('compile:stop'),
   clearCache: () => ipcRenderer.invoke('compile:clearCache'),

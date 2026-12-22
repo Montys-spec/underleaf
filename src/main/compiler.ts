@@ -3,10 +3,11 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { latexmkEntries, parseLatexLog } from '../shared/logParser.ts'
 import { compileHints, extractPreambleInfo } from '../shared/texScan.ts'
-import type { CompileResult, CompileStageEvent, ResolvedCompiler } from '../shared/types.ts'
+import type { BuildScript, CompileResult, CompileStageEvent, ProjectSettings, ResolvedCompiler } from '../shared/types.ts'
 import { atomicCopyFile, mapLimit, type Project } from './project.ts'
 import { readTextFile } from './textFile.ts'
 import { TOOL_ENV } from './tools.ts'
+import { projectBuildScript, withoutProjectScript } from './trust.ts'
 
 const ENGINE_FLAG: Record<ResolvedCompiler, string> = {
   pdflatex: '-pdf',
@@ -59,6 +60,19 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+/** latexmk passes names through a shell and TeX, where these characters have a meaning of their own. */
+const UNSAFE_PATH = /[`$"\\\n\r]/
+
+export function latexmkArgs(settings: ProjectSettings, compiler: ResolvedCompiler, outDir: string, fileName: string): string[] {
+  const args = [ENGINE_FLAG[compiler] ?? '-pdf', '-f', '-interaction=nonstopmode', '-file-line-error', '-synctex=1']
+  if (settings.shellEscape) args.push('-shell-escape')
+  // Fast single-pass preview: skip bibtex/biber and repeated cross-ref runs.
+  if (settings.draftMode) args.push('-bibtex-', '-e', '$max_repeat=1')
+  // A name starting with "-" would be read as an option.
+  args.push(`-outdir=${outDir}`, fileName.startsWith('-') ? `./${fileName}` : fileName)
+  return args
+}
+
 export class CompileRunner {
   private child?: ChildProcess
   private exitPromise?: Promise<void>
@@ -69,7 +83,9 @@ export class CompileRunner {
     project: Project,
     activeFile?: string,
     savePdf = false,
-    onStage?: (stage: CompileStageEvent) => void
+    onStage?: (stage: CompileStageEvent) => void,
+    /** Whether the project's own latexmkrc may run. */
+    trusts: (script: BuildScript) => Promise<boolean> = async () => false
   ): Promise<CompileResult> {
     await this.stopAndWait()
     const run = ++this.generation
@@ -88,23 +104,18 @@ export class CompileRunner {
       return failure(started, mainFile, compiler, `Main file "${mainFile}" does not exist. Choose another one in Project settings.`)
     }
 
+    if (UNSAFE_PATH.test(mainAbs)) {
+      return failure(started, mainFile, compiler, `"${mainAbs}" cannot be compiled because the name contains one of the characters \` $ " \\. Rename the file or folder and try again.`)
+    }
+
     await fs.mkdir(outDir, { recursive: true })
     // \include{dir/file} writes dir/file.aux into the output directory, which must already exist.
     await mirrorDirectories(project, path.dirname(mainAbs), outDir)
 
-    const args = [
-      ENGINE_FLAG[compiler] ?? '-pdf',
-      '-f',
-      '-interaction=nonstopmode',
-      '-file-line-error',
-      '-synctex=1'
-    ]
-    if (project.settings.shellEscape) args.push('-shell-escape')
-    if (project.settings.draftMode) {
-      // Fast single-pass preview: skip bibtex/biber and repeated cross-ref runs.
-      args.push('-bibtex-', '-e', '$max_repeat=1')
-    }
-    args.push(`-outdir=${outDir}`, path.basename(mainAbs))
+    const script = await projectBuildScript(path.dirname(mainAbs))
+    const blockedScript = script && !(await trusts(script)) ? script : undefined
+    const args = latexmkArgs(project.settings, compiler, outDir, path.basename(mainAbs))
+    if (blockedScript) args.unshift(...(await withoutProjectScript()))
 
     const env = {
       ...TOOL_ENV,
@@ -208,7 +219,8 @@ export class CompileRunner {
       durationMs: Date.now() - started,
       mainFile,
       compiler,
-      savedPdf
+      savedPdf,
+      blockedScript
     }
   }
 

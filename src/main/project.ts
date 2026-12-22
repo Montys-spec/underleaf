@@ -21,6 +21,19 @@ const DEFAULT_SETTINGS: ProjectSettings = {
   draftMode: false
 }
 
+/** Settings travel with the project, so keep only values of the expected kind. */
+export function sanitizeSettings(raw: unknown): ProjectSettings {
+  const s = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const compilers: ProjectSettings['compiler'][] = ['auto', 'pdflatex', 'xelatex', 'lualatex']
+  return {
+    mainFile: typeof s.mainFile === 'string' && s.mainFile ? s.mainFile : DEFAULT_SETTINGS.mainFile,
+    compiler: compilers.find((c) => c === s.compiler) ?? DEFAULT_SETTINGS.compiler,
+    compileTargetMode: s.compileTargetMode === 'main' ? 'main' : 'auto',
+    shellEscape: s.shellEscape === true,
+    draftMode: s.draftMode === true
+  }
+}
+
 const OWN_WRITE_TTL_MS = 1500
 const OWN_WRITE_PRUNE_MS = 10_000
 
@@ -143,6 +156,10 @@ export class Project {
   }
 
   async load(): Promise<void> {
+    // Builds write into this folder and "clear cache" deletes from it, so it must really be here.
+    if ((await fs.lstat(this.metaDir).catch(() => null))?.isSymbolicLink()) {
+      throw new Error(`This folder cannot be opened because its ${META_DIR} folder is a link to somewhere else.`)
+    }
     try {
       await fs.mkdir(this.metaDir, { recursive: true })
       // Keep build output out of git without touching the user's own .gitignore.
@@ -152,7 +169,7 @@ export class Project {
     }
     try {
       const raw = await fs.readFile(path.join(this.metaDir, SETTINGS_FILE), 'utf8')
-      this.settings = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) }
+      this.settings = sanitizeSettings(JSON.parse(raw))
     } catch {
       this.settings = { ...DEFAULT_SETTINGS, mainFile: (await this.detectMainFile()) ?? 'main.tex' }
       await this.saveSettings(this.settings).catch(() => {})

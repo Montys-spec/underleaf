@@ -96,7 +96,7 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
       <div className="pane-header">
         <span className="pane-title">Source control</span>
         <div className="pane-actions">
-          {status.isRepo && status.hasRemote && (
+          {status.isRepo && !status.untrusted && status.hasRemote && (
             <>
               <button className="icon-btn" title="Pull" disabled={!!busy} onClick={() => act('pull', () => window.underleaf.gitPull(), 'Pulled latest changes.')}>
                 <DownIcon />
@@ -123,7 +123,24 @@ export function GitPanel({ refreshSeq, beforeCommit, onShowDiff, onNotify, onCon
         </div>
       )}
 
-      {status.isRepo && (
+      {status.untrusted && (
+        <div className="panel-note">
+          <p>
+            This repository is set up to run its own commands on your Mac (<code>{status.untrusted.names.slice(0, 4).join(', ')}</code>). Allow them only if
+            you trust where the project came from.
+          </p>
+          <button
+            className="btn btn-primary"
+            disabled={!!busy}
+            onClick={() => act('trust', () => window.underleaf.trustProject({ git: status.untrusted!.hash }))}
+          >
+            Allow and continue
+          </button>
+          {error && <p className="form-error">{error}</p>}
+        </div>
+      )}
+
+      {status.isRepo && !status.untrusted && (
         <div className="git-body">
           <div className="git-branch">
             On <b>{status.branch || 'main'}</b>

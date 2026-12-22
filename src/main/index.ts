@@ -1,8 +1,8 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, protocol, shell, type MenuItemConstructorOptions } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, net, protocol, session, shell, type MenuItemConstructorOptions } from 'electron'
 import { promises as fs, existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { LspOptions, MenuCommand, ProjectInfo, ProjectSettings, RecentProject, SearchOptions, ThemePreference } from '@shared/types'
+import type { LspOptions, MenuCommand, ProjectInfo, ProjectSettings, RecentProject, SearchOptions, ThemePreference, TrustGrant } from '@shared/types'
 import { CompileRunner } from './compiler'
 import { gitCommit, gitDiff, gitDiscard, gitIgnorePattern, gitInit, gitPull, gitPush, gitStage, gitStatus, gitUnstage } from './git'
 import { TexlabBridge } from './lsp'
@@ -11,13 +11,14 @@ import { projectOutline, projectPreambleContext, projectSymbols, replaceInProjec
 import { SpellService } from './spell'
 import { forwardSearch, inverseSearch } from './synctex'
 import { readTextFile } from './textFile'
+import { gitCommands, TrustStore } from './trust'
 import { getTemplate, listTemplates } from './templates'
 
 // Register custom scheme for streaming compiled PDFs directly to pdf.js without cloning buffers over IPC.
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'underleaf-pdf',
-    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true, bypassCSP: true }
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true }
   }
 ])
 
@@ -32,8 +33,15 @@ const runner = new CompileRunner()
 // Helper binaries ship in the app bundle; in development they live in resources/bin.
 const bundledBin = app.isPackaged ? path.join(process.resourcesPath, 'bin') : path.join(app.getAppPath(), 'resources', 'bin')
 // A texlab binary shipped inside the app bundle takes precedence over a Homebrew install.
-const texlab = new TexlabBridge(bundledBin, (msg) => win?.webContents.send('lsp:message', msg))
+const texlab = new TexlabBridge(bundledBin, path.join(app.getPath('userData'), 'no-latexmk'), (msg) => win?.webContents.send('lsp:message', msg))
 const spell = new SpellService(bundledBin)
+const trust = new TrustStore(path.join(app.getPath('userData'), 'trusted-projects.json'))
+
+/** Commands the repository would run that the user has not allowed yet. */
+async function untrustedGit(root: string): Promise<{ names: string[]; hash: string } | null> {
+  const commands = await gitCommands(root)
+  return commands && (await trust.get(root)).git !== commands.hash ? commands : null
+}
 
 const recentFile = (): string => path.join(app.getPath('userData'), 'recent-projects.json')
 
@@ -81,6 +89,7 @@ async function openProject(root: string): Promise<ProjectInfo> {
   const p = new Project(root)
   if (!existsSync(p.root)) throw new Error(`The folder "${p.root}" no longer exists.`)
   await p.load()
+  if (p.settings.shellEscape && !(await trust.get(p.root)).shellEscape) p.settings.shellEscape = false
   await runner.stopAndWait()
   project?.close()
   builtFile = undefined
@@ -283,7 +292,13 @@ function registerIpc(): void {
     win?.setRepresentedFilename('')
   })
   ipcMain.handle('project:refresh', () => requireProject().info())
-  ipcMain.handle('project:saveSettings', (_e, s: ProjectSettings) => requireProject().saveSettings(s))
+  ipcMain.handle('project:saveSettings', async (_e, s: ProjectSettings) => {
+    const p = requireProject()
+    // Turning it on in the settings is the user's approval; a project file alone is not.
+    if (s.shellEscape && !p.settings.shellEscape) await trust.grant(p.root, { shellEscape: true })
+    return p.saveSettings(s)
+  })
+  ipcMain.handle('project:trust', (_e, grant: TrustGrant) => trust.grant(requireProject().root, grant))
 
   ipcMain.handle('fs:read', (_e, rel: string) => readTextFile(requireProject().resolve(rel)))
   ipcMain.handle('fs:readBinary', async (_e, rel: string) => new Uint8Array(await fs.readFile(requireProject().resolve(rel))))
@@ -343,9 +358,13 @@ function registerIpc(): void {
 
   ipcMain.handle('compile:run', async (_e, activeFile?: string, savePdf?: boolean) => {
     const p = requireProject()
-    const res = await runner.compile(p, activeFile, savePdf, (stage) => {
-      win?.webContents.send('compile:stage', stage)
-    })
+    const res = await runner.compile(
+      p,
+      activeFile,
+      savePdf,
+      (stage) => win?.webContents.send('compile:stage', stage),
+      async (script) => (await trust.get(p.root)).rc === script.hash
+    )
     // The project may have been switched while this was running.
     if (res.status !== 'cancelled' && project === p) {
       builtFile = res.mainFile
@@ -420,28 +439,29 @@ function registerIpc(): void {
   ipcMain.handle('tools:outline', () => projectOutline(requireProject()))
   ipcMain.handle('tools:preamble', () => projectPreambleContext(requireProject()))
 
-  ipcMain.handle('git:status', () => gitStatus(requireProject().root))
+  ipcMain.handle('git:status', async () => {
+    const { root } = requireProject()
+    const commands = await untrustedGit(root)
+    if (commands) return { available: true, isRepo: true, changes: [], commits: [], hasRemote: false, ahead: 0, behind: 0, untrusted: commands }
+    return gitStatus(root)
+  })
   ipcMain.handle('git:init', () => gitInit(requireProject().root))
-  ipcMain.handle('git:commit', (_e, message: string) => gitCommit(requireProject().root, message))
-  ipcMain.handle('git:diff', (_e, rel: string) => {
-    const p = requireProject()
-    return gitDiff(p.root, p.relative(p.resolve(rel)))
-  })
-  ipcMain.handle('git:stage', (_e, rel: string) => {
-    const p = requireProject()
-    return gitStage(p.root, p.relative(p.resolve(rel)))
-  })
-  ipcMain.handle('git:unstage', (_e, rel: string) => {
-    const p = requireProject()
-    return gitUnstage(p.root, p.relative(p.resolve(rel)))
-  })
-  ipcMain.handle('git:discard', (_e, rel: string) => {
-    const p = requireProject()
-    return gitDiscard(p.root, p.relative(p.resolve(rel)), (abs) => shell.trashItem(abs))
-  })
-  ipcMain.handle('git:ignorePattern', (_e, pattern: string) => gitIgnorePattern(requireProject().root, pattern))
-  ipcMain.handle('git:push', () => gitPush(requireProject().root))
-  ipcMain.handle('git:pull', () => gitPull(requireProject().root))
+  /** Every other git action needs a repository whose own commands, if any, were allowed. */
+  const handleGit = <A extends unknown[]>(channel: string, run: (p: Project, ...args: A) => Promise<unknown>) =>
+    ipcMain.handle(channel, async (_e, ...args) => {
+      const p = requireProject()
+      if (await untrustedGit(p.root)) throw new Error('Allow this repository to run its own commands first.')
+      return run(p, ...(args as A))
+    })
+  const inside = (p: Project, rel: string) => p.relative(p.resolve(rel))
+  handleGit('git:commit', (p, message: string) => gitCommit(p.root, message))
+  handleGit('git:diff', (p, rel: string) => gitDiff(p.root, inside(p, rel)))
+  handleGit('git:stage', (p, rel: string) => gitStage(p.root, inside(p, rel)))
+  handleGit('git:unstage', (p, rel: string) => gitUnstage(p.root, inside(p, rel)))
+  handleGit('git:discard', (p, rel: string) => gitDiscard(p.root, inside(p, rel), (abs) => shell.trashItem(abs)))
+  handleGit('git:ignorePattern', (p, pattern: string) => gitIgnorePattern(p.root, pattern))
+  handleGit('git:push', (p) => gitPush(p.root))
+  handleGit('git:pull', (p) => gitPull(p.root))
 
   ipcMain.handle('lsp:start', (_e, opts: LspOptions) => {
     const p = requireProject()
@@ -573,6 +593,10 @@ app.on('open-file', (e, file) => {
 
 app.whenReady().then(() => {
   app.setName('Underleaf')
+  // The page needs nothing beyond copy and paste (no location, camera, notifications…).
+  const allowed = new Set(['clipboard-read', 'clipboard-sanitized-write'])
+  session.defaultSession.setPermissionRequestHandler((_w, permission, done) => done(allowed.has(permission)))
+  session.defaultSession.setPermissionCheckHandler((_w, permission) => allowed.has(permission))
   registerPdfProtocol()
   buildMenu()
   registerIpc()
