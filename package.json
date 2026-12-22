@@ -8,7 +8,7 @@
   "scripts": {
     "build": "npm run native && electron-vite build",
     "dev": "npm run native && electron-vite dev",
-    "dist": "npm run build && electron-builder --mac --publish never",
+    "dist": "npm run build && electron-builder --mac --publish never && node scripts/check-package.mjs",
     "native": "sh scripts/build-native.sh && sh scripts/fetch-texlab.sh",
     "package": "npm run build && electron-builder --mac dir",
     "start": "npm run build && electron-vite preview",
@@ -49,15 +49,13 @@
     "tar": "^8.0.2",
     "app-builder-lib": {
       "plist": "^5.2.2",
-      "semver": "^7.8.6",
-      "minimatch": "^11.0.8"
+      "semver": "^7.8.6"
     },
     "@electron/osx-sign": {
       "plist": "^5.2.2"
     },
     "@electron/universal": {
-      "plist": "^5.2.2",
-      "minimatch": "^11.0.8"
+      "plist": "^5.2.2"
     }
   },
   "author": "Monty",
