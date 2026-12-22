@@ -415,6 +415,9 @@ export const PdfPane = memo(function PdfPane(props: Props) {
         <div className="pdf-search-bar">
           <input
             ref={searchInputRef}
+            // Focused as soon as it exists; the frame callbacks above only cover reopening it.
+            autoFocus
+            aria-label="Find in PDF"
             value={searchQuery}
             placeholder="Find in PDF…"
             spellCheck={false}
