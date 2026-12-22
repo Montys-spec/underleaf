@@ -1,11 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { promises as fs } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { constants, promises as fs } from 'node:fs'
 import path from 'node:path'
-import { latexmkEntries, parseLatexLog } from '../shared/logParser.ts'
+import { locateLogEntries } from '../shared/logLocate.ts'
+import { latexmkEntries, parseLatexLog, type ParsedLogEntry } from '../shared/logParser.ts'
 import { compileHints, extractPreambleInfo } from '../shared/texScan.ts'
-import type { CompileResult, CompileStageEvent, ResolvedCompiler } from '../shared/types.ts'
-import { atomicCopyFile, mapLimit, type Project } from './project.ts'
+import type { BuildScript, CompileResult, CompileStageEvent, FileNode, LogEntry, ProjectSettings, ResolvedCompiler } from '../shared/types.ts'
+import { atomicCopyFile, mapLimit, META_DIR, saveProblem, type Project } from './project.ts'
+import { readTextFile } from './textFile.ts'
 import { TOOL_ENV } from './tools.ts'
+import { projectBuildScript, withoutProjectScript } from './trust.ts'
 
 const ENGINE_FLAG: Record<ResolvedCompiler, string> = {
   pdflatex: '-pdf',
@@ -41,6 +45,59 @@ export function parseCompileStage(chunk: string): CompileStageEvent | null {
   return null
 }
 
+/**
+ * Where the finished PDF of a document is kept. TeX writes its own output in place and deletes it
+ * after a fatal error, so viewing, saving and SyncTeX use this copy of the last complete build.
+ */
+export function previewPdfPath(outDir: string, mainFile: string): string {
+  return path.join(outDir, '.preview', `${path.basename(mainFile, path.extname(mainFile))}.pdf`)
+}
+
+async function updatePreview(pdfPath: string, preview: string): Promise<void> {
+  await fs.mkdir(path.dirname(preview), { recursive: true })
+  await atomicCopyFile(pdfPath, preview)
+  const synctex = (pdf: string) => pdf.replace(/\.pdf$/, '.synctex.gz')
+  await atomicCopyFile(synctex(pdfPath), synctex(preview)).catch(() => {})
+}
+
+/** Project files listed in TeX's record of everything it read (`.fls`). */
+export function parseRecorder(fls: string, root: string): string[] {
+  const cwd = /^PWD (.*)$/m.exec(fls)?.[1] ?? root
+  const files = new Set<string>()
+  for (const m of fls.matchAll(/^INPUT (.*)$/gm)) {
+    const rel = path.relative(root, path.resolve(cwd, m[1])).split(path.sep).join('/')
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.startsWith(`${META_DIR}/`)) files.add(rel)
+  }
+  return [...files]
+}
+
+/** Fills in the file and line of entries that the log only describes. */
+async function locate(project: Project, entries: ParsedLogEntry[]): Promise<LogEntry[]> {
+  const files: string[] = []
+  // Listing a large project takes a moment and is rarely needed.
+  if (entries.some((e) => e.search)) {
+    const add = (nodes: FileNode[]) => {
+      for (const n of nodes) {
+        if (n.type === 'file') files.push(n.path)
+        else add(n.children ?? [])
+      }
+    }
+    add(await project.readTree().catch(() => []))
+  }
+  return locateLogEntries(entries, {
+    files,
+    readFile: (file) => readTextFile(project.resolve(file)),
+    md5: (text) => createHash('md5').update(text).digest('hex')
+  })
+}
+
+/** Says why a build failed when TeX itself reported no error. */
+function unexplainedFailure(timedOut: boolean, rawLog: string): string {
+  if (timedOut) return `Stopped after ${TIMEOUT_MS / 60_000} minutes. The document probably contains an endless loop.`
+  if (/^No pages of output/m.test(rawLog)) return 'The document is empty: there is nothing to print between \\begin{document} and \\end{document} yet.'
+  return 'LaTeX stopped without saying why. The raw logs below may show the reason; “Recompile from scratch” often helps.'
+}
+
 function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   const pid = child.pid
   if (pid) {
@@ -58,19 +115,37 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+/** latexmk passes names through a shell and TeX, where these characters have a meaning of their own. */
+const UNSAFE_PATH = /[`$"\\\n\r]/
+
+export function latexmkArgs(settings: ProjectSettings, compiler: ResolvedCompiler, outDir: string, fileName: string): string[] {
+  const args = [ENGINE_FLAG[compiler] ?? '-pdf', '-f', '-interaction=nonstopmode', '-file-line-error', '-synctex=1']
+  if (settings.shellEscape) args.push('-shell-escape')
+  // Fast single-pass preview: skip bibtex/biber and repeated cross-ref runs.
+  if (settings.draftMode) args.push('-bibtex-', '-e', '$max_repeat=1')
+  // A name starting with "-" would be read as an option.
+  args.push(`-outdir=${outDir}`, fileName.startsWith('-') ? `./${fileName}` : fileName)
+  return args
+}
+
 export class CompileRunner {
   private child?: ChildProcess
   private exitPromise?: Promise<void>
-  private cancelled = false
+  /** Bumped by every new compile and every stop; a run whose number is out of date has been cancelled. */
+  private generation = 0
 
   async compile(
     project: Project,
     activeFile?: string,
     savePdf = false,
-    onStage?: (stage: CompileStageEvent) => void
+    onStage?: (stage: CompileStageEvent) => void,
+    /** Whether the project's own latexmkrc may run. */
+    trusts: (script: BuildScript) => Promise<boolean> = async () => false
   ): Promise<CompileResult> {
-    await this.stopAndWait()
-    this.cancelled = false
+    // Claimed before anything is awaited, so a stop right after this call is not missed.
+    const run = ++this.generation
+    await this.endChild()
+    const isCancelled = () => run !== this.generation
     const started = Date.now()
     const { mainFile, compiler } = await resolveTarget(project, activeFile)
     const mainAbs = project.resolve(mainFile)
@@ -85,23 +160,29 @@ export class CompileRunner {
       return failure(started, mainFile, compiler, `Main file "${mainFile}" does not exist. Choose another one in Project settings.`)
     }
 
-    await fs.mkdir(outDir, { recursive: true })
+    if (UNSAFE_PATH.test(mainAbs)) {
+      return failure(started, mainFile, compiler, `"${mainAbs}" cannot be compiled because the name contains one of the characters \` $ " \\. Rename the file or folder and try again.`)
+    }
+
+    try {
+      await fs.mkdir(outDir, { recursive: true })
+      await fs.access(outDir, constants.W_OK)
+    } catch (err) {
+      return failure(started, mainFile, compiler, `The PDF cannot be made because nothing can be written to the project folder: ${saveProblem(err)}`)
+    }
     // \include{dir/file} writes dir/file.aux into the output directory, which must already exist.
     await mirrorDirectories(project, path.dirname(mainAbs), outDir)
 
-    const args = [
-      ENGINE_FLAG[compiler] ?? '-pdf',
-      '-f',
-      '-interaction=nonstopmode',
-      '-file-line-error',
-      '-synctex=1'
-    ]
-    if (project.settings.shellEscape) args.push('-shell-escape')
-    if (project.settings.draftMode) {
-      // Fast single-pass preview: skip bibtex/biber and repeated cross-ref runs.
-      args.push('-bibtex-', '-e', '$max_repeat=1')
-    }
-    args.push(`-outdir=${outDir}`, path.basename(mainAbs))
+    const script = await projectBuildScript(path.dirname(mainAbs))
+    const blockedScript = script && !(await trusts(script)) ? script : undefined
+    const args = latexmkArgs(project.settings, compiler, outDir, path.basename(mainAbs))
+    if (blockedScript) args.unshift(...(await withoutProjectScript()))
+    // After a draft, latexmk believes everything is up to date although references are still missing.
+    const draftMarker = path.join(outDir, '.draft')
+    const draft = Boolean(project.settings.draftMode)
+    const afterDraft = !draft && (await fs.access(draftMarker).then(() => true, () => false))
+    if (afterDraft) args.unshift('-g')
+    if (draft) await fs.writeFile(draftMarker, '')
 
     const env = {
       ...TOOL_ENV,
@@ -132,7 +213,12 @@ export class CompileRunner {
       }
     }
 
+    // Stopped, or replaced by a newer compile, while the document was still being looked up.
+    if (isCancelled()) return { ...failure(started, mainFile, compiler, 'Cancelled'), status: 'cancelled', entries: [] }
+
     let exitCode: number | null = null
+    let timedOut = false
+    let missingTex = false
     let resolveExit!: () => void
     this.exitPromise = new Promise<void>((r) => {
       resolveExit = r
@@ -143,6 +229,7 @@ export class CompileRunner {
       this.child = child
       let killTimer: NodeJS.Timeout | undefined
       const timer = setTimeout(() => {
+        timedOut = true
         killProcessGroup(child, 'SIGTERM')
         killTimer = setTimeout(() => killProcessGroup(child, 'SIGKILL'), KILL_GRACE_MS)
       }, TIMEOUT_MS)
@@ -151,6 +238,7 @@ export class CompileRunner {
       child.on('error', (err) => {
         appendOutput(`\n${err.message}`)
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          missingTex = true
           appendOutput('\nlatexmk was not found. Install MacTeX from https://tug.org/mactex/.')
         }
       })
@@ -166,17 +254,29 @@ export class CompileRunner {
 
     if (truncated) output = '[output truncated to last 4 MB]\n' + output
 
-    const rawLog = await fs.readFile(logPath, 'utf8').catch(() => '')
+    // Without LaTeX, any log on disk is from an earlier build.
+    const rawLog = missingTex ? '' : await fs.readFile(logPath, 'utf8').catch(() => '')
     const parseOpts = { root: project.root, mainDir: project.relative(path.dirname(mainAbs)) }
-    const entries = parseLatexLog(rawLog, parseOpts)
-    entries.push(...latexmkEntries(output, parseOpts))
-    const hasPdf = await fs
-      .access(pdfPath)
-      .then(() => true)
-      .catch(() => false)
+    const entries = await locate(project, [
+      ...parseLatexLog(rawLog, parseOpts),
+      // A draft stops after one pass on purpose, which latexmk reports as a failure.
+      ...(draft ? [] : latexmkEntries(output, parseOpts))
+    ])
+    const cancelled = isCancelled()
+    const preview = previewPdfPath(outDir, mainFile)
+    const exists = (file: string) => fs.access(file).then(() => true, () => false)
+    // After a fatal error the file on disk, if any, belongs to an earlier build.
+    const hasPdf = !missingTex && !/^(?:(?:!|.*:\d+:) +==> Fatal error occurred|No pages of output)/m.test(rawLog) && (await exists(pdfPath))
+    if (hasPdf && !cancelled) await updatePreview(pdfPath, preview)
 
+    if (missingTex) {
+      entries.push({ level: 'error', message: 'LaTeX is not installed. Underleaf needs MacTeX, which is free, to make PDFs.' })
+    }
     const hasErrors = entries.some((e) => e.level === 'error')
-    const status = this.cancelled ? 'cancelled' : exitCode === 0 && !hasErrors ? 'success' : 'failure'
+    const status = cancelled ? 'cancelled' : (draft ? hasPdf : exitCode === 0) && !hasErrors ? 'success' : 'failure'
+    if (status === 'failure' && !hasErrors) entries.push({ level: 'error', message: unexplainedFailure(timedOut, rawLog) })
+    if (afterDraft && status !== 'cancelled') await fs.rm(draftMarker, { force: true })
+    const fls = await fs.readFile(path.join(outDir, `${jobname}.fls`), 'utf8').catch(() => '')
     // Keep a copy beside the source, like a normal LaTeX setup. Only clean builds overwrite it,
     // so a broken compile never replaces the last good PDF.
     let savedPdf: string | undefined
@@ -185,7 +285,7 @@ export class CompileRunner {
       const targetRel = project.relative(target)
       try {
         project.markOwnWrite(targetRel)
-        await atomicCopyFile(pdfPath, target)
+        await atomicCopyFile(preview, target)
         project.markOwnWrite(targetRel)
         savedPdf = targetRel
       } catch (err) {
@@ -195,21 +295,34 @@ export class CompileRunner {
     return {
       status,
       hasPdf,
-      pdfPath: hasPdf ? pdfPath : undefined,
+      pdfPath: hasPdf ? preview : undefined,
+      pdfOutdated: !hasPdf && (await exists(preview)),
+      missingTex,
+      inputs: parseRecorder(fls, project.root),
       entries,
       rawLog,
       output,
       durationMs: Date.now() - started,
       mainFile,
       compiler,
-      savedPdf
+      savedPdf,
+      blockedScript
     }
   }
 
   stop(): void {
+    this.generation++
+    this.killChild()
+  }
+
+  async stopAndWait(): Promise<void> {
+    this.generation++
+    await this.endChild()
+  }
+
+  private killChild(): void {
     const child = this.child
     if (!child) return
-    this.cancelled = true
     killProcessGroup(child, 'SIGTERM')
     const force = setTimeout(() => {
       if (this.child === child) killProcessGroup(child, 'SIGKILL')
@@ -217,10 +330,9 @@ export class CompileRunner {
     child.once('close', () => clearTimeout(force))
   }
 
-  async stopAndWait(): Promise<void> {
-    if (!this.child) return
+  private async endChild(): Promise<void> {
     const wait = this.exitPromise
-    this.stop()
+    this.killChild()
     if (wait) await wait
   }
 }
@@ -258,7 +370,7 @@ async function preambleNeedsUnicode(project: Project, mainFile: string): Promise
     visited.add(rel)
     let text: string
     try {
-      text = await fs.readFile(project.resolve(rel), 'utf8')
+      text = await readTextFile(project.resolve(rel))
     } catch {
       continue
     }
@@ -292,7 +404,7 @@ async function preambleNeedsUnicode(project: Project, mainFile: string): Promise
  *   override the project's engine when pdflatex is selected.
  */
 export async function resolveTarget(project: Project, activeFile?: string): Promise<{ mainFile: string; compiler: ResolvedCompiler }> {
-  const read = (rel: string) => fs.readFile(project.resolve(rel), 'utf8').then(compileHints, () => null)
+  const read = (rel: string) => readTextFile(project.resolve(rel)).then(compileHints, () => null)
   let mainFile = project.settings.mainFile
   const mode = project.settings.compileTargetMode ?? 'auto'
   if (mode === 'auto' && activeFile?.endsWith('.tex')) {

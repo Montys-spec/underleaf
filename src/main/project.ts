@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
-import { promises as fs, realpathSync, watch, type FSWatcher } from 'node:fs'
+import { constants, promises as fs, realpathSync, watch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
+import { encodeLike } from './textFile.ts'
 import type { FileNode, FsChangeEvent, ProjectInfo, ProjectSettings } from '../shared/types.ts'
 
 export const META_DIR = '.underleaf'
@@ -18,6 +19,19 @@ const DEFAULT_SETTINGS: ProjectSettings = {
   compileTargetMode: 'auto',
   shellEscape: false,
   draftMode: false
+}
+
+/** Settings travel with the project, so keep only values of the expected kind. */
+export function sanitizeSettings(raw: unknown): ProjectSettings {
+  const s = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const compilers: ProjectSettings['compiler'][] = ['auto', 'pdflatex', 'xelatex', 'lualatex']
+  return {
+    mainFile: typeof s.mainFile === 'string' && s.mainFile ? s.mainFile : DEFAULT_SETTINGS.mainFile,
+    compiler: compilers.find((c) => c === s.compiler) ?? DEFAULT_SETTINGS.compiler,
+    compileTargetMode: s.compileTargetMode === 'main' ? 'main' : 'auto',
+    shellEscape: s.shellEscape === true,
+    draftMode: s.draftMode === true
+  }
 }
 
 const OWN_WRITE_TTL_MS = 1500
@@ -44,12 +58,23 @@ function makeTmpPath(targetPath: string): string {
   return path.join(dir, `${TMP_PREFIX}${process.pid}-${Date.now()}-${rand}`)
 }
 
+/** The real file behind a path, so replacing it keeps symbolic links intact. */
+async function writeTarget(filePath: string): Promise<{ target: string; mode?: number }> {
+  const target = await fs.realpath(filePath).catch(() => null)
+  if (!target) return { target: filePath }
+  // Renaming over a write-protected file would succeed, so respect the protection explicitly.
+  await fs.access(target, constants.W_OK)
+  return { target, mode: (await fs.stat(target)).mode & 0o7777 }
+}
+
 /** Writes a file atomically via a sibling temp file and rename, cleaning up on error. */
 export async function atomicWriteFile(filePath: string, data: string | Uint8Array): Promise<void> {
-  const tmp = makeTmpPath(filePath)
+  const { target, mode } = await writeTarget(filePath)
+  const tmp = makeTmpPath(target)
   try {
     await fs.writeFile(tmp, data, typeof data === 'string' ? 'utf8' : undefined)
-    await fs.rename(tmp, filePath)
+    if (mode !== undefined) await fs.chmod(tmp, mode)
+    await fs.rename(tmp, target)
   } catch (err) {
     await fs.unlink(tmp).catch(() => {})
     throw err
@@ -58,10 +83,11 @@ export async function atomicWriteFile(filePath: string, data: string | Uint8Arra
 
 /** Copies a file atomically via a sibling temp file and rename, cleaning up on error. */
 export async function atomicCopyFile(srcPath: string, destPath: string): Promise<void> {
-  const tmp = makeTmpPath(destPath)
+  const { target } = await writeTarget(destPath)
+  const tmp = makeTmpPath(target)
   try {
     await fs.copyFile(srcPath, tmp)
-    await fs.rename(tmp, destPath)
+    await fs.rename(tmp, target)
   } catch (err) {
     await fs.unlink(tmp).catch(() => {})
     throw err
@@ -79,6 +105,19 @@ export function buildNamespace(relPath: string): string {
   return `${stem}-${hash}`
 }
 
+/** Explains why a file could not be written, without system error codes. */
+export function saveProblem(err: unknown): string {
+  const { code, message } = err as NodeJS.ErrnoException
+  if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') return 'you do not have permission to change files in this folder.'
+  if (code === 'ENOSPC') return 'the disk is full.'
+  if (code === 'ENOENT') return 'its folder no longer exists.'
+  return message
+}
+
+function hashOf(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
 function safeRealpathSync(p: string): string {
   try {
     return realpathSync(p)
@@ -92,8 +131,8 @@ export class Project {
   settings: ProjectSettings = { ...DEFAULT_SETTINGS }
   private watcher?: FSWatcher
   private debounce = new Map<string, NodeJS.Timeout>()
-  /** Paths written by the app itself recently; their change events are not echoed back. */
-  private ownWrites = new Map<string, number>()
+  /** Files the app wrote recently (with the bytes, for text), so their change events are not echoed back. */
+  private ownWrites = new Map<string, { at: number; hash?: string }>()
 
   constructor(root: string) {
     this.root = safeRealpathSync(path.resolve(root))
@@ -117,15 +156,23 @@ export class Project {
   }
 
   async load(): Promise<void> {
-    await fs.mkdir(this.metaDir, { recursive: true })
-    // Keep build output out of git without touching the user's own .gitignore.
-    await atomicWriteFile(path.join(this.metaDir, '.gitignore'), '*\n')
+    // Builds write into this folder and "clear cache" deletes from it, so it must really be here.
+    if ((await fs.lstat(this.metaDir).catch(() => null))?.isSymbolicLink()) {
+      throw new Error(`This folder cannot be opened because its ${META_DIR} folder is a link to somewhere else.`)
+    }
+    try {
+      await fs.mkdir(this.metaDir, { recursive: true })
+      // Keep build output out of git without touching the user's own .gitignore.
+      await atomicWriteFile(path.join(this.metaDir, '.gitignore'), '*\n')
+    } catch {
+      // A read-only folder can still be read; compiling and saving explain the problem themselves.
+    }
     try {
       const raw = await fs.readFile(path.join(this.metaDir, SETTINGS_FILE), 'utf8')
-      this.settings = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) }
+      this.settings = sanitizeSettings(JSON.parse(raw))
     } catch {
       this.settings = { ...DEFAULT_SETTINGS, mainFile: (await this.detectMainFile()) ?? 'main.tex' }
-      await this.saveSettings(this.settings)
+      await this.saveSettings(this.settings).catch(() => {})
     }
   }
 
@@ -172,11 +219,21 @@ export class Project {
     return path.relative(this.root, full).split(path.sep).join('/')
   }
 
-  /** Atomically writes a project file and suppresses the resulting watcher echo. */
-  async writeFileAtomic(rel: string, content: string): Promise<void> {
+  /**
+   * Atomically writes a project file in its existing encoding, without echoing the change back.
+   * Returns 'conflict' without writing if the file no longer contains `base`.
+   */
+  async writeFileAtomic(rel: string, content: string, base?: string): Promise<'saved' | 'conflict'> {
     const full = this.resolve(rel)
-    this.markOwnWrite(rel)
-    await atomicWriteFile(full, content)
+    try {
+      const bytes = await encodeLike(full, content, base)
+      if (!bytes) return 'conflict'
+      this.markOwnWrite(rel, bytes)
+      await atomicWriteFile(full, bytes)
+      return 'saved'
+    } catch (err) {
+      throw new Error(`Could not save "${rel}": ${saveProblem(err)}`)
+    }
   }
 
   async readTree(dir = this.root, visited = new Set<string>([this.root])): Promise<FileNode[]> {
@@ -245,28 +302,37 @@ export class Project {
     return candidates[0] ?? texFiles[0]
   }
 
-  markOwnWrite(rel: string): void {
+  markOwnWrite(rel: string, bytes?: Uint8Array): void {
     const now = Date.now()
     const normalized = rel.split(path.sep).join('/')
-    this.ownWrites.set(normalized, now)
+    this.ownWrites.set(normalized, { at: now, hash: bytes && hashOf(bytes) })
     // Prune stale entries so ownWrites stays bounded in long-running sessions.
     if (this.ownWrites.size > 32) {
-      for (const [k, ts] of this.ownWrites) {
-        if (now - ts > OWN_WRITE_PRUNE_MS) this.ownWrites.delete(k)
+      for (const [k, { at }] of this.ownWrites) {
+        if (now - at > OWN_WRITE_PRUNE_MS) this.ownWrites.delete(k)
       }
     }
   }
 
   isOwnWrite(rel: string): boolean {
     const normalized = rel.split(path.sep).join('/')
-    const ts = this.ownWrites.get(normalized)
-    if (ts === undefined) return false
-    if (Date.now() - ts < OWN_WRITE_TTL_MS) return true
+    const at = this.ownWrites.get(normalized)?.at
+    if (at === undefined) return false
+    if (Date.now() - at < OWN_WRITE_TTL_MS) return true
     this.ownWrites.delete(normalized)
     return false
   }
 
+  /** True if someone else changed a file right after the app wrote it. */
+  private async changedSinceOwnWrite(rel: string): Promise<boolean> {
+    const hash = this.ownWrites.get(rel)?.hash
+    if (!hash) return false
+    const bytes = await fs.readFile(this.resolve(rel)).catch(() => null)
+    return bytes !== null && hashOf(bytes) !== hash
+  }
+
   watch(onChange: (e: FsChangeEvent) => void): void {
+    const renamed = new Set<string>()
     try {
       this.watcher = watch(this.root, { recursive: true }, (event, filename) => {
         if (!filename) return
@@ -275,16 +341,21 @@ export class Project {
         if (base.startsWith(TMP_PREFIX)) return
         const top = rel.split('/')[0]
         if (top === META_DIR || top === '.git' || top === 'node_modules') return
-        if (this.isOwnWrite(rel)) return
-        const key = event === 'rename' ? '__tree__' : rel
+        const own = this.isOwnWrite(rel)
+        const key = own ? `own:${rel}` : event === 'rename' ? '__tree__' : rel
+        if (key === '__tree__') renamed.add(rel)
         clearTimeout(this.debounce.get(key))
         this.debounce.set(
           key,
           setTimeout(() => {
             this.debounce.delete(key)
-            if (this.isOwnWrite(rel)) return
+            if (own) {
+              void this.changedSinceOwnWrite(rel).then((changed) => changed && onChange({ kind: 'file', path: rel }))
+              return
+            }
             if (event === 'rename') {
-              onChange({ kind: 'tree' })
+              onChange({ kind: 'tree', paths: [...renamed] })
+              renamed.clear()
               return
             }
             onChange({ kind: 'file', path: rel })

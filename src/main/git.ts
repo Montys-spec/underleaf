@@ -1,13 +1,15 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { GitStatus } from '@shared/types'
-import { atomicWriteFile } from './project'
-import { findExecutable, runTool } from './tools'
+import type { GitChange, GitStatus } from '../shared/types.ts'
+import { atomicWriteFile } from './project.ts'
+import { findExecutable, runTool } from './tools.ts'
 
+/** Shows files as they are, without converter programs. */
+const PLAIN_DIFF = ['--no-ext-diff', '--no-textconv']
 const EMPTY_TREE_HASH = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 
 async function runGit(root: string, args: string[], timeout = 30_000) {
-  return runTool('git', ['-c', 'core.quotepath=false', ...args], { cwd: root, timeout })
+  return runTool('git', ['--literal-pathspecs', '-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', ...args], { cwd: root, timeout })
 }
 
 async function git(root: string, args: string[], timeout = 30_000): Promise<string> {
@@ -21,23 +23,48 @@ async function hasHead(root: string): Promise<boolean> {
   return res.code === 0
 }
 
+/** Whether the last commit contains this file. */
+async function inHead(root: string, file: string): Promise<boolean> {
+  return (await runGit(root, ['cat-file', '-e', `HEAD:./${file}`])).code === 0
+}
+
+/** The old name of a staged rename, which git reports only alongside the new one. */
+async function renamedFrom(root: string, file: string): Promise<string | undefined> {
+  const { changes } = await gitStatus(root)
+  return changes.find((c) => c.path === file)?.from
+}
+
+/** Parses `git status --porcelain=v1 -z -b`, where names are never quoted and a rename is followed by its old name. */
+export function parseStatus(output: string): { head: string; entries: GitChange[] } {
+  const fields = output.split('\0')
+  const head = fields[0]?.startsWith('## ') ? fields.shift()!.slice(3) : ''
+  const entries: GitChange[] = []
+  for (let i = 0; i < fields.length; i++) {
+    if (!fields[i]) continue
+    const status = fields[i].slice(0, 2)
+    const entry: GitChange = { status, path: fields[i].slice(3) }
+    if (/[RC]/.test(status)) entry.from = fields[++i]
+    entries.push(entry)
+  }
+  return { head, entries }
+}
+
 export async function gitStatus(root: string): Promise<GitStatus> {
   const empty: GitStatus = { available: false, isRepo: false, changes: [], commits: [], hasRemote: false, ahead: 0, behind: 0 }
   if (!findExecutable('git')) return empty
   const inside = await runGit(root, ['rev-parse', '--show-toplevel'])
   if (inside.code !== 0) return { ...empty, available: true }
 
-  const status = await git(root, ['status', '--porcelain=v1', '-b', '--untracked-files=all', '--', '.'])
-  const lines = status.split('\n').filter(Boolean)
-  const head = lines[0]?.startsWith('## ') ? lines.shift()!.slice(3) : ''
+  const status = await git(root, ['status', '--porcelain=v1', '-z', '-b', '--untracked-files=all', '--', '.'])
+  const { head, entries } = parseStatus(status)
   const branch = head.replace(/^No commits yet on /, '').split('...')[0].trim()
   const ahead = Number(/ahead (\d+)/.exec(head)?.[1] ?? 0)
   const behind = Number(/behind (\d+)/.exec(head)?.[1] ?? 0)
   // Porcelain paths are relative to the repository root, which may be above the project folder.
-  const prefix = (await git(root, ['rev-parse', '--show-prefix'])).trim()
-  const changes = lines
-    .map((l) => ({ status: l.slice(0, 2), path: l.slice(3).replace(/^"|"$/g, '').split(' -> ').pop()! }))
-    .map((c) => ({ ...c, path: c.path.startsWith(prefix) ? c.path.slice(prefix.length) : c.path }))
+  const prefix = (await git(root, ['rev-parse', '--show-prefix'])).replace(/\n$/, '')
+  const inProject = (p: string) => (p.startsWith(prefix) ? p.slice(prefix.length) : p)
+  const changes = entries
+    .map((c) => ({ ...c, path: inProject(c.path), ...(c.from !== undefined && { from: inProject(c.from) }) }))
     .filter((c) => !c.path.startsWith('.underleaf/'))
 
   const log = await runGit(root, ['log', '-n', '40', '--format=%H%x1f%s%x1f%an%x1f%at'])
@@ -61,8 +88,15 @@ export async function gitInit(root: string): Promise<void> {
 
 export async function gitCommit(root: string, message: string): Promise<void> {
   if (!message.trim()) throw new Error('Write a short message describing the changes.')
-  const staged = await runGit(root, ['diff', '--cached', '--name-only', '--', '.'])
-  if (!staged.stdout.trim()) {
+  const stagedNames = async (...paths: string[]) =>
+    (await runGit(root, ['diff', '--cached', '--name-only', '--no-relative', '-z', ...paths])).stdout.split('\0').filter(Boolean)
+  const staged = await stagedNames('--', '.')
+  // The project may be a folder inside a larger repository.
+  const elsewhere = (await stagedNames()).filter((f) => !staged.includes(f))
+  if (elsewhere.length) {
+    throw new Error(`This repository also has staged changes outside the project (${elsewhere.slice(0, 3).join(', ')}). Commit or unstage them first.`)
+  }
+  if (!staged.length) {
     await git(root, ['add', '-A', '--', '.'])
   }
   await git(root, ['commit', '-m', message])
@@ -73,26 +107,30 @@ export async function gitStage(root: string, file: string): Promise<void> {
 }
 
 export async function gitUnstage(root: string, file: string): Promise<void> {
+  const from = await renamedFrom(root, file)
   if (await hasHead(root)) {
-    await git(root, ['reset', 'HEAD', '--', file])
+    await git(root, ['reset', '-q', 'HEAD', '--', file, ...(from ? [from] : [])])
   } else {
     await git(root, ['rm', '--cached', '--', file])
   }
 }
 
-export async function gitDiscard(root: string, file: string, trashUntracked?: (abs: string) => Promise<void>): Promise<void> {
-  const tracked = await runGit(root, ['ls-files', '--error-unmatch', '--', file])
-  if (tracked.code !== 0) {
-    const abs = path.resolve(root, file)
-    if (trashUntracked) await trashUntracked(abs)
-    else await fs.unlink(abs)
+/** Reverts a file to the last commit, or removes it if it was never committed. The discarded version goes to the Trash. */
+export async function gitDiscard(root: string, file: string, trash: (abs: string) => Promise<void>): Promise<void> {
+  const abs = path.resolve(root, file)
+  const trashCurrent = async () => {
+    if (await fs.lstat(abs).catch(() => null)) await trash(abs)
+  }
+  if (await inHead(root, file)) {
+    await trashCurrent()
+    await git(root, ['checkout', 'HEAD', '--', file])
     return
   }
-  if (await hasHead(root)) {
-    await git(root, ['checkout', 'HEAD', '--', file])
-  } else {
-    await git(root, ['rm', '-f', '--', file])
-  }
+  const from = await renamedFrom(root, file)
+  const tracked = await runGit(root, ['ls-files', '--error-unmatch', '--', file])
+  if (tracked.code === 0) await git(root, ['rm', '-q', '--cached', '-f', '--', file])
+  await trashCurrent()
+  if (from && (await inHead(root, from))) await git(root, ['checkout', 'HEAD', '--', from])
 }
 
 export async function gitIgnorePattern(root: string, pattern: string): Promise<void> {
@@ -108,15 +146,15 @@ export async function gitDiff(root: string, file: string): Promise<string> {
   const tracked = await runGit(root, ['ls-files', '--error-unmatch', '--', file])
   if (tracked.code !== 0) {
     // New untracked files have no diff against HEAD; show their whole content as added.
-    const { stdout } = await runGit(root, ['diff', '--no-index', '--', '/dev/null', file])
+    const { stdout } = await runGit(root, ['diff', ...PLAIN_DIFF, '--no-index', '--', '/dev/null', file])
     return stdout
   }
   if (!(await hasHead(root))) {
     // 0-commit repo: diff staged/working file against git's empty tree.
-    const { stdout } = await runGit(root, ['diff', EMPTY_TREE_HASH, '--', file])
+    const { stdout } = await runGit(root, ['diff', ...PLAIN_DIFF, EMPTY_TREE_HASH, '--', file])
     return stdout
   }
-  return git(root, ['diff', 'HEAD', '--', file])
+  return git(root, ['diff', ...PLAIN_DIFF, 'HEAD', '--', file])
 }
 
 export async function gitPush(root: string): Promise<string> {

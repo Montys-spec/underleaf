@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { MACTEX_URL } from '../shared/buildStatus.ts'
 import { extractPreambleInfo, findLabels, findStructureEvents, parseBibEntries } from '../shared/texScan.ts'
 import type {
   FileNode,
@@ -10,8 +11,9 @@ import type {
   SearchOptions,
   WordCount
 } from '../shared/types.ts'
-import { atomicWriteFile, mapLimit, type Project } from './project.ts'
-import { runTool } from './tools.ts'
+import { mapLimit, type Project } from './project.ts'
+import { normalizeEol, readTextFile } from './textFile.ts'
+import { findExecutable, runTool } from './tools.ts'
 
 const TEXT_EXT = /\.(tex|bib|sty|cls|txt|md|bst|bbx|cbx|ltx|dtx|ins|cfg|def|tikz)$/i
 const MAX_SEARCH_RESULTS = 2000
@@ -47,10 +49,13 @@ export function expandReplacement(replacement: string, fullMatch: string, groups
 }
 
 export async function wordCount(project: Project): Promise<WordCount> {
+  if (!findExecutable('texcount')) {
+    throw new Error(`Counting words needs LaTeX, which is not installed on this Mac. You can get MacTeX for free from ${MACTEX_URL}.`)
+  }
   const main = project.resolve(project.settings.mainFile)
   const { stdout, stderr, code } = await runTool('texcount', ['-inc', '-utf8', '-brief', main], { cwd: path.dirname(main) })
   if (code !== 0 && !stdout.trim()) {
-    throw new Error(stderr || 'texcount failed. It is part of MacTeX; make sure MacTeX is installed.')
+    throw new Error(stderr || 'The words could not be counted. Make sure MacTeX is completely installed.')
   }
   return parseTexcountOutput(stdout, project, path.dirname(main))
 }
@@ -93,6 +98,25 @@ export function buildMatcher(opts: SearchOptions): RegExp {
   return new RegExp(source, `gu${opts.caseSensitive ? '' : 'i'}`)
 }
 
+/** Replaces matches line by line, exactly as the search results list them. */
+export function replaceInText(text: string, opts: SearchOptions, replacement: string): { text: string; count: number } {
+  const re = buildMatcher(opts)
+  let count = 0
+  const lines = normalizeEol(text)
+    .split('\n')
+    .map((line) =>
+      line.replace(re, (match: string, ...args: unknown[]) => {
+        if (!match) return match
+        count++
+        if (!opts.regex) return replacement
+        // Capture groups come before the numeric match offset.
+        const groups = args.slice(0, args.findIndex((a) => typeof a === 'number')) as (string | undefined)[]
+        return expandReplacement(replacement, match, groups)
+      })
+    )
+  return { text: lines.join('\n'), count }
+}
+
 export async function searchProject(
   project: Project,
   opts: SearchOptions,
@@ -104,7 +128,7 @@ export async function searchProject(
     if (overrides && Object.prototype.hasOwnProperty.call(overrides, file)) {
       return { file, text: overrides[file] }
     }
-    const text = await fs.readFile(project.resolve(file), 'utf8').catch(() => null)
+    const text = await readTextFile(project.resolve(file)).catch(() => null)
     return { file, text }
   })
 
@@ -114,7 +138,7 @@ export async function searchProject(
   for (const { file, text } of contents) {
     if (text === null) continue
     const matches: SearchFileResult['matches'] = []
-    const lines = text.split('\n')
+    const lines = normalizeEol(text).split('\n')
     for (let i = 0; i < lines.length && total < MAX_SEARCH_RESULTS; i++) {
       const lineText = lines[i]
       re.lastIndex = 0
@@ -146,27 +170,21 @@ export async function replaceInProject(
   opts: SearchOptions,
   replacement: string
 ): Promise<{ files: string[]; replacements: number }> {
-  const re = buildMatcher(opts)
   const textFiles = allFiles(await project.readTree()).filter((f) => TEXT_EXT.test(f))
   const changed: string[] = []
   let replacements = 0
 
+  // A file reachable through a link as well must only be changed once.
+  const seen = new Set<string>()
   await mapLimit(textFiles, 12, async (file) => {
-    const full = project.resolve(file)
-    const text = await fs.readFile(full, 'utf8').catch(() => null)
+    const real = await fs.realpath(project.resolve(file)).catch(() => null)
+    if (!real || seen.has(real)) return
+    seen.add(real)
+    const text = await readTextFile(project.resolve(file)).catch(() => null)
     if (text === null) return
-    let count = 0
-    const fileRe = new RegExp(re.source, re.flags)
-    const next = text.replace(fileRe, (...args) => {
-      count++
-      if (!opts.regex) return replacement
-      const fullMatch = args[0] as string
-      const groups = args.slice(1, -2) as (string | undefined)[]
-      return expandReplacement(replacement, fullMatch, groups)
-    })
+    const { text: next, count } = replaceInText(text, opts, replacement)
     if (count > 0) {
-      project.markOwnWrite(file)
-      await atomicWriteFile(full, next)
+      await project.writeFileAtomic(file, next)
       changed.push(file)
       replacements += count
     }
@@ -182,7 +200,7 @@ export async function projectSymbols(project: Project): Promise<ProjectSymbols> 
   const symbols: ProjectSymbols = { labels: [], citations: [], files }
   const scanFiles = files.filter((f) => f.endsWith('.tex') || f.endsWith('.bib'))
   const scanned = await mapLimit(scanFiles, 16, async (file) => {
-    const text = await fs.readFile(project.resolve(file), 'utf8').catch(() => '')
+    const text = await readTextFile(project.resolve(file)).catch(() => '')
     if (file.endsWith('.tex')) {
       return { labels: findLabels(text).map((l) => ({ ...l, file })), citations: [] }
     }
@@ -230,7 +248,7 @@ export async function projectOutline(project: Project): Promise<ProjectOutlineIt
     if (depth > 16 || activeStack.has(rel) || (visitedCount.get(rel) ?? 0) > 4) return
     let text: string
     try {
-      text = await fs.readFile(project.resolve(rel), 'utf8')
+      text = await readTextFile(project.resolve(rel))
     } catch {
       return
     }
@@ -277,7 +295,7 @@ export async function projectPreambleContext(project: Project): Promise<ProjectP
     if (depth > 10 || visited.has(rel)) return
     let text: string
     try {
-      text = await fs.readFile(project.resolve(rel), 'utf8')
+      text = await readTextFile(project.resolve(rel))
     } catch {
       return
     }

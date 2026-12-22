@@ -12,7 +12,7 @@ import {
 } from '@codemirror/lsp-client'
 import type { Extension, Text } from '@codemirror/state'
 import { keymap, type EditorView } from '@codemirror/view'
-import type { LspOptions, LspStatus } from '@shared/types'
+import { SERVER_EXIT, type LspOptions, type LspStatus } from '@shared/types'
 
 export interface LspDiagnostic {
   range: { start: { line: number; character: number }; end: { line: number; character: number } }
@@ -122,7 +122,9 @@ export class TexlabClient {
   constructor(
     private root: string,
     private onDiagnostics: (absPath: string, diagnostics: LspDiagnostic[]) => void,
-    displayFile: (absPath: string) => Promise<EditorView | null>
+    displayFile: (absPath: string) => Promise<EditorView | null>,
+    /** Called when texlab stops on its own. */
+    private onExit: () => void
   ) {
     UnderleafWorkspace.displayFile = (uri) => displayFile(uriToPath(uri))
   }
@@ -153,6 +155,13 @@ export class TexlabClient {
       notificationHandlers: {
         'textDocument/publishDiagnostics': (_c, params: { uri: string; diagnostics: LspDiagnostic[] }) => {
           this.onDiagnostics(uriToPath(params.uri), params.diagnostics)
+          return true
+        },
+        [SERVER_EXIT]: () => {
+          if (gen === this.gen) {
+            this.stop()
+            this.onExit()
+          }
           return true
         }
       }

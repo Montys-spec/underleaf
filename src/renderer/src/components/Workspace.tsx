@@ -1,3 +1,4 @@
+import { openSearchPanel } from '@codemirror/search'
 import { findReferences, jumpToDefinition, renameSymbol, serverCompletionSource } from '@codemirror/lsp-client'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { documentLanguage, findOutline, findStructureEvents, type OutlineItem } from '@shared/texScan'
@@ -14,20 +15,22 @@ import type {
   ProjectSymbols
 } from '@shared/types'
 import { fallbackSource, snippetSource } from '../editor/completions'
-import { EditorManager, LATEX_EXT } from '../editor/manager'
+import { BIB_EXT, EditorManager, LATEX_EXT } from '../editor/manager'
 import { forgetWord, ignoreWord, misspelledWordAt, proseSample } from '../editor/spell'
+import { clampEditorShare, MAX_SIDEBAR, MIN_PANE, MIN_SIDEBAR } from '@shared/paneLayout'
 import type { ImageSource } from '../editor/visual/widgets'
 import { TexlabClient } from '../lsp/texlab'
 import { pdfToImageUrl } from '../pdf/thumbnail'
 import { getPrefs, setPrefs, usePrefs, type Prefs } from '../prefs'
 import { load, save } from '../storage'
 import { ContextMenu, type MenuItem, type MenuRequest } from './ContextMenu'
-import { ConfirmDialog, DiffDialog, errorMessage, PromptDialog, SettingsDialog, WordCountDialog, type ConfirmRequest, type PromptRequest } from './Dialogs'
+import { ConfirmDialog, DiffDialog, errorMessage, PromptDialog, SettingsDialog, TemplateDialog, WordCountDialog, type ConfirmRequest, type PromptRequest } from './Dialogs'
 import { BINARY_EXT, EditorPane, IMAGE_EXT } from './EditorPane'
 import { EditorToolbar, type EditorMode } from './EditorToolbar'
 import { FileTree, parentDir } from './FileTree'
+import { dialogOpen } from './focus'
 import { GitPanel } from './GitPanel'
-import { FilesIcon, GitIcon, HomeIcon, LeafIcon, SearchIcon, SettingsIcon, SidebarIcon, TextIcon } from './icons'
+import { FilesIcon, GitIcon, HomeIcon, LeafIcon, SearchIcon, SettingsIcon, SidebarIcon, TextIcon, WarningIcon } from './icons'
 import { Outline } from './Outline'
 import { PdfPane, type SyncRequest, type ZoomRequest } from './PdfPane'
 import { QuickOpen } from './QuickOpen'
@@ -40,12 +43,20 @@ const AUTOSAVE_MS = 800
 const AUTOCOMPILE_MS = 2500
 const SPLITTER_W = 5
 
+/** What replaces the workspace: the start page, a picked or new project, or one opened from Finder. */
+export type LeaveTarget = 'home' | 'open' | 'new' | 'pending'
+
 type SidebarTab = 'files' | 'search' | 'git'
 
 interface Props {
   initial: ProjectInfo
   /** Called after unsaved work is flushed; the parent decides what replaces the workspace. */
-  onLeave: (next: 'home' | 'open' | 'new') => void
+  onLeave: (next: LeaveTarget) => void
+}
+
+interface Toast {
+  message: string
+  action?: { label: string; run: () => void }
 }
 
 function joinPath(dir: string, name: string): string {
@@ -104,6 +115,11 @@ function treeHas(nodes: FileNode[], path: string): boolean {
   return false
 }
 
+/** Whether editing this file can change the PDF; notes and other loose files should not start a build. */
+function affectsBuild(path: string, last: CompileResult | null): boolean {
+  return LATEX_EXT.test(path) || BIB_EXT.test(path) || !last?.inputs || last.inputs.includes(path)
+}
+
 export function Workspace({ initial, onLeave }: Props) {
   const [info, setInfo] = useState(initial)
   const [tabs, setTabs] = useState<string[]>([])
@@ -125,7 +141,10 @@ export function Workspace({ initial, onLeave }: Props) {
   const [wordCountOpen, setWordCountOpen] = useState(false)
   const [quickOpen, setQuickOpen] = useState(false)
   const [diffPath, setDiffPath] = useState<string | null>(null)
-  const [toast, setToast] = useState<string | null>(null)
+  const [toast, setToast] = useState<Toast | null>(null)
+  const [pickTemplate, setPickTemplate] = useState(false)
+  /** A build script whose banner the user closed; it stays skipped. */
+  const [hiddenScript, setHiddenScript] = useState<string | null>(null)
   const [sidebarVisible, setSidebarVisible] = useState(() => load('sidebarVisible', true))
   const [sidebarW, setSidebarW] = useState(() => load('sidebarWidth', 240))
   const [editorFrac, setEditorFrac] = useState(() => load('editorFraction', 0.5))
@@ -141,7 +160,11 @@ export function Workspace({ initial, onLeave }: Props) {
 
   const bodyRef = useRef<HTMLDivElement>(null)
   const compilingRef = useRef(false)
-  const pendingCompile = useRef(false)
+  /** A build asked for while another one was running. */
+  const pendingCompile = useRef<{ auto: boolean } | null>(null)
+  const compileEnded = useRef(0)
+  /** The logs were opened by a failed build, so the next PDF closes them again. */
+  const autoLogs = useRef(false)
   const autosaveTimer = useRef<number | undefined>(undefined)
   const autocompileTimer = useRef<number | undefined>(undefined)
   const outlineTimer = useRef<number | undefined>(undefined)
@@ -288,10 +311,11 @@ export function Workspace({ initial, onLeave }: Props) {
 
   const relPath = useCallback((abs: string) => (abs.startsWith(initial.root + '/') ? abs.slice(initial.root.length + 1) : null), [initial.root])
 
-  const notify = useCallback((message: string) => {
-    setToast(message)
+  const notify = useCallback((message: string, action?: Toast['action']) => {
+    const next = { message, action }
+    setToast(next)
     window.clearTimeout(toastTimer.current)
-    toastTimer.current = window.setTimeout(() => setToast((t) => (t === message ? null : t)), 5000)
+    toastTimer.current = window.setTimeout(() => setToast((t) => (t === next ? null : t)), action ? 8000 : 5000)
   }, [])
 
   const showError = useCallback((err: unknown) => notify(errorMessage(err)), [notify])
@@ -322,6 +346,12 @@ export function Workspace({ initial, onLeave }: Props) {
     }
   }, [manager])
 
+  /** Pauses autosave for a file that changed on disk while it has unsaved edits, and shows the banner. */
+  const markConflict = useCallback((path: string) => {
+    conflictedRef.current = new Set(conflictedRef.current).add(path)
+    setConflicted((prev) => (prev.has(path) ? prev : new Set(prev).add(path)))
+  }, [])
+
   /** Serialized, coalescing save queue so concurrent saves never overlap or corrupt saved state. */
   const saveAll = useCallback(async () => {
     window.clearTimeout(autosaveTimer.current)
@@ -341,7 +371,10 @@ export function Workspace({ initial, onLeave }: Props) {
           if (!docSnapshot) continue
           const content = docSnapshot.toString()
           try {
-            await api.writeFile(path, content)
+            if ((await api.writeFile(initial.root, path, content, manager.savedContent(path))) === 'conflict') {
+              markConflict(path)
+              continue
+            }
             manager.markSaved(path, docSnapshot)
             texlabRef.current?.didSave(`${initial.root}/${path}`)
             wroteAny = true
@@ -365,12 +398,38 @@ export function Workspace({ initial, onLeave }: Props) {
     })
     saveChainRef.current = p
     await p
-  }, [initial.root, manager, refreshPreamble, refreshProjectOutline, refreshSymbols, showError])
+  }, [initial.root, manager, markConflict, refreshPreamble, refreshProjectOutline, refreshSymbols, showError])
 
-  const compile = useCallback(async () => {
+  /** Saves open files. If some could not be saved, asks before their edits would be lost. */
+  const saveOrAsk = useCallback(
+    async (paths?: string[]): Promise<boolean> => {
+      await saveAll()
+      const stuck = manager.dirtyPaths().filter((p) => !paths || paths.includes(p))
+      if (!stuck.length) return true
+      return new Promise((resolve) =>
+        setConfirm({
+          title: 'Unsaved changes',
+          message: (
+            <p>
+              Your edits in <b>{stuck.join(', ')}</b> could not be saved, or the file also changed on disk. Continue and lose these edits?
+            </p>
+          ),
+          confirmLabel: 'Discard edits',
+          danger: true,
+          focusCancel: true,
+          onConfirm: () => resolve(true),
+          onCancel: () => resolve(false)
+        })
+      )
+    },
+    [manager, saveAll]
+  )
+
+  /** Builds the document. Automatic builds never cover the PDF with the logs while the user types. */
+  const compile = useCallback(async ({ auto = false } = {}) => {
     window.clearTimeout(autocompileTimer.current)
     if (compilingRef.current) {
-      pendingCompile.current = true
+      pendingCompile.current = { auto: auto && (pendingCompile.current?.auto ?? true) }
       return
     }
     compilingRef.current = true
@@ -383,22 +442,26 @@ export function Workspace({ initial, onLeave }: Props) {
       errorCursorRef.current = -1
       setResult(res)
       manager.applyCompileDiagnostics(res.entries)
-      if (res.hasPdf) {
-        setPdfUrl(await api.getPdfUrl())
-      } else if (res.status !== 'cancelled') {
-        setPdfUrl(null)
+      if (res.status === 'cancelled') return
+      // After a failed build this is the last PDF that worked, with the same URL as before.
+      setPdfUrl(res.hasPdf || res.pdfOutdated ? await api.getPdfUrl() : null)
+      if (res.hasPdf && autoLogs.current) {
+        autoLogs.current = false
+        setShowLogs(false)
+      } else if (!res.hasPdf && !(auto && res.pdfOutdated)) {
+        autoLogs.current = true
         setShowLogs(true)
       }
     } catch (err) {
       showError(err)
     } finally {
       compilingRef.current = false
+      compileEnded.current = Date.now()
       setCompiling(false)
       setCompileStage(null)
-      if (pendingCompile.current) {
-        pendingCompile.current = false
-        void compile()
-      }
+      const next = pendingCompile.current
+      pendingCompile.current = null
+      if (next) void compile(next)
     }
   }, [manager, saveAll, showError])
 
@@ -430,7 +493,7 @@ export function Workspace({ initial, onLeave }: Props) {
   const closeTabs = useCallback(
     async (paths: string[], { save: shouldSave = true } = {}) => {
       if (paths.length === 0) return
-      if (shouldSave) await saveAll()
+      if (shouldSave && !(await saveOrAsk(paths))) return
       for (const p of paths) manager.close(p)
       setDirty(new Set(manager.dirtyPaths()))
       setConflicted((prev) => {
@@ -449,7 +512,7 @@ export function Workspace({ initial, onLeave }: Props) {
       if (neighbour) await openFile(neighbour)
       else setActive(null)
     },
-    [manager, openFile, saveAll]
+    [manager, openFile, saveOrAsk]
   )
 
   const openAt = useCallback(
@@ -479,7 +542,7 @@ export function Workspace({ initial, onLeave }: Props) {
   )
 
   const resolveConflict = useCallback(
-    async (path: string, action: 'keep' | 'reload' | 'dismiss') => {
+    async (path: string, action: 'keep' | 'reload') => {
       setConflicted((prev) => {
         const next = new Set(prev)
         next.delete(path)
@@ -490,7 +553,7 @@ export function Workspace({ initial, onLeave }: Props) {
         if (docSnap) {
           try {
             const content = docSnap.toString()
-            await api.writeFile(path, content)
+            await api.writeFile(initial.root, path, content)
             manager.markSaved(path, docSnap)
             texlabRef.current?.didSave(`${initial.root}/${path}`)
             setDirty(new Set(manager.dirtyPaths()))
@@ -520,7 +583,7 @@ export function Workspace({ initial, onLeave }: Props) {
     try {
       const boxes = await api.syncForward(path, cur.line, cur.column)
       if (!boxes.length) {
-        notify('No matching place in the PDF. Recompile and try again.')
+        notify('This place is not in the PDF yet. Recompile and try again.')
         return
       }
       setShowLogs(false)
@@ -535,7 +598,7 @@ export function Workspace({ initial, onLeave }: Props) {
       try {
         const hit = await api.syncInverse(page, x, y)
         if (hit) await openAt(hit.file, hit.line, hit.column ? hit.column - 1 : undefined)
-        else notify('No matching source line for this spot.')
+        else notify('No text belongs to this spot in the PDF.')
       } catch (err) {
         showError(err)
       }
@@ -576,17 +639,28 @@ export function Workspace({ initial, onLeave }: Props) {
     [info.settings, manager, saveProjectSettings]
   )
 
+  const allowScript = useCallback(
+    async (hash: string) => {
+      try {
+        await api.trustProject({ rc: hash })
+        void compile()
+      } catch (err) {
+        showError(err)
+      }
+    },
+    [compile, showError]
+  )
+
   const clearCache = useCallback(async () => {
     await api.clearCache()
     void compile()
   }, [compile])
 
   const leave = useCallback(
-    async (next: 'home' | 'open' | 'new') => {
-      await saveAll()
-      onLeave(next)
+    async (next: LeaveTarget) => {
+      if (await saveOrAsk()) onLeave(next)
     },
-    [onLeave, saveAll]
+    [onLeave, saveOrAsk]
   )
 
   // ---- File operations -------------------------------------------------------------------
@@ -607,6 +681,23 @@ export function Workspace({ initial, onLeave }: Props) {
         }
       }),
     [openFile, refresh]
+  )
+
+  /** Fills a project that has no LaTeX files yet from a template. */
+  const startFrom = useCallback(
+    async (templateId: string) => {
+      try {
+        const next = await api.addTemplate(templateId)
+        setInfo(next)
+        void refreshPreamble()
+        void refreshProjectOutline()
+        await openFile(next.settings.mainFile)
+        void compile()
+      } catch (err) {
+        showError(err)
+      }
+    },
+    [compile, openFile, refreshPreamble, refreshProjectOutline, showError]
   )
 
   const newFolder = useCallback(
@@ -681,6 +772,7 @@ export function Workspace({ initial, onLeave }: Props) {
         ),
         confirmLabel: 'Move to Trash',
         danger: true,
+        focusCancel: true,
         onConfirm: async () => {
           await api.trashPath(node.path)
           await closeTabs(
@@ -717,7 +809,7 @@ export function Workspace({ initial, onLeave }: Props) {
       items.push(
         { label: 'New file…', onSelect: () => newFile(dir), separatorBefore: items.length > 0 },
         { label: 'New folder…', onSelect: () => newFolder(dir) },
-        { label: 'Upload files…', onSelect: () => void upload(dir) }
+        { label: 'Add files from your Mac…', onSelect: () => void upload(dir) }
       )
       if (node) {
         items.push(
@@ -739,10 +831,10 @@ export function Workspace({ initial, onLeave }: Props) {
         y,
         items: [
           { label: 'Close', onSelect: () => void closeTabs([path]) },
-          { label: 'Close Others', disabled: others.length === 0, onSelect: () => void closeTabs(others) },
-          { label: 'Close All', onSelect: () => void closeTabs([...tabsRef.current]) },
+          { label: 'Close others', disabled: others.length === 0, onSelect: () => void closeTabs(others) },
+          { label: 'Close all', onSelect: () => void closeTabs([...tabsRef.current]) },
           {
-            label: 'Copy Relative Path',
+            label: 'Copy path',
             separatorBefore: true,
             onSelect: () => {
               void navigator.clipboard.writeText(path)
@@ -823,15 +915,31 @@ export function Workspace({ initial, onLeave }: Props) {
     setMenu({ x, y, items })
   }
 
+  const scheduleAutocompile = useCallback(() => {
+    if (!getPrefs().autoCompile) return
+    window.clearTimeout(autocompileTimer.current)
+    autocompileTimer.current = window.setTimeout(() => void compile({ auto: true }), AUTOCOMPILE_MS)
+  }, [compile])
+
+  const stopCompile = useCallback(() => {
+    // Also forget builds that typing has queued up, or stopping would only start the next one.
+    pendingCompile.current = null
+    window.clearTimeout(autocompileTimer.current)
+    void api.stopCompile()
+  }, [])
+
+  const toggleLogs = useCallback(() => {
+    autoLogs.current = false
+    setShowLogs((v) => !v)
+  }, [])
+
   actions.current = {
     compile: () => void compile(),
     scheduleAutosave: () => {
       window.clearTimeout(autosaveTimer.current)
       autosaveTimer.current = window.setTimeout(() => void saveAll(), AUTOSAVE_MS)
-      if (getPrefs().autoCompile) {
-        window.clearTimeout(autocompileTimer.current)
-        autocompileTimer.current = window.setTimeout(() => void compile(), AUTOCOMPILE_MS)
-      }
+      const path = activeRef.current
+      if (path && affectsBuild(path, resultRef.current)) scheduleAutocompile()
     },
     syncToPdf: () => void syncToPdf(),
     contextMenu: (pos, x, y) => void editorContextMenu(pos, x, y),
@@ -883,8 +991,10 @@ export function Workspace({ initial, onLeave }: Props) {
       for (const t of toOpen) await openFile(t)
       const first = activeSaved && toOpen.includes(activeSaved) ? activeSaved : toOpen[0]
       if (first) await openFile(first)
+      // After the tabs, so the document that was open last is the one that gets built.
+      // A project without any LaTeX file shows how to start one instead of an error.
+      if (initial.texFiles.length) void compile()
     })()
-    void compile()
 
     const unsubStage = api.onCompileStage((e) => setCompileStage(e.stage))
 
@@ -899,14 +1009,27 @@ export function Workspace({ initial, onLeave }: Props) {
         if (!rel) return null
         await openFile(rel)
         return manager.view
+      },
+      () => {
+        // Restart after a crash, but fall back to the built-in completion if it keeps happening.
+        manager.setLanguageServer(null)
+        if (restarts++ < 2) startTexlab()
+        else {
+          setLspStatus({ available: false, error: 'texlab stopped unexpectedly. Reopen the project to start it again.' })
+          void refreshSymbols()
+        }
       }
     )
     texlabRef.current = texlab
-    texlab.start({ chktex: getPrefs().styleHints }).then((status) => {
-      setLspStatus(status)
-      if (status.available) manager.setLanguageServer((path) => texlab.extensionFor(`${initial.root}/${path}`))
-      else void refreshSymbols()
-    })
+    let restarts = 0
+    const startTexlab = () =>
+      void texlab.start({ chktex: getPrefs().styleHints }).then((status) => {
+        if (texlabRef.current !== texlab) return
+        setLspStatus(status)
+        if (status.available) manager.setLanguageServer((path) => texlab.extensionFor(`${initial.root}/${path}`))
+        else void refreshSymbols()
+      })
+    startTexlab()
 
     return () => {
       unsubStage()
@@ -916,6 +1039,7 @@ export function Workspace({ initial, onLeave }: Props) {
       window.clearTimeout(toastTimer.current)
       clearImageCache()
       texlab.stop()
+      texlabRef.current = null
       manager.setLanguageServer(null)
       manager.destroy()
     }
@@ -1007,19 +1131,16 @@ export function Workspace({ initial, onLeave }: Props) {
     () =>
       api.onFsChange(async (e) => {
         clearImageCache()
+        // Figures or chapters changed by another program. Changes made by the build itself don't count.
+        const changed = e.kind === 'file' ? [e.path] : e.paths
+        const builtJustNow = compilingRef.current || Date.now() - compileEnded.current < 1000
+        if (!builtJustNow && changed.some((p) => resultRef.current?.inputs?.includes(p) || BIB_EXT.test(p))) scheduleAutocompile()
         const handleDiskFile = async (path: string) => {
           if (!manager.has(path)) return
           const content = await api.readFile(path).catch(() => null)
           if (content === null) return
           const status = manager.reloadFromDisk(path, content)
-          if (status === 'conflict') {
-            setConflicted((prev) => {
-              if (prev.has(path)) return prev
-              const next = new Set(prev)
-              next.add(path)
-              return next
-            })
-          }
+          if (status === 'conflict') markConflict(path)
         }
 
         if (e.kind === 'file') {
@@ -1045,7 +1166,7 @@ export function Workspace({ initial, onLeave }: Props) {
         }
         if (gone.length) await closeTabs(gone, { save: false })
       }),
-    [clearImageCache, closeTabs, manager, refresh, refreshPreamble, refreshProjectOutline, refreshSymbols]
+    [clearImageCache, closeTabs, manager, markConflict, refresh, refreshPreamble, refreshProjectOutline, refreshSymbols, scheduleAutocompile]
   )
 
   const exportPdf = useCallback(async () => {
@@ -1059,8 +1180,11 @@ export function Workspace({ initial, onLeave }: Props) {
 
   const savePdfNow = useCallback(async () => {
     try {
-      const { path: saved } = await api.savePdfNow()
-      notify(`Saved ${saved}`)
+      const { path: saved, outdated } = await api.savePdfNow()
+      notify(outdated ? `Saved ${saved} from the last build that worked.` : `Saved ${saved}`, {
+        label: 'Show in Finder',
+        run: () => void api.revealInFinder(saved).catch(showError)
+      })
       void refresh()
       setGitRefresh((n) => n + 1)
     } catch (err) {
@@ -1080,6 +1204,8 @@ export function Workspace({ initial, onLeave }: Props) {
   useEffect(
     () =>
       api.onMenu((cmd: MenuCommand) => {
+        // One dialog at a time. Saving still works, and a project opened from Finder is never ignored.
+        if (dialogOpen() && !['save', 'compile', 'open-pending'].includes(cmd)) return
         switch (cmd) {
           case 'compile': {
             // Do not hijack Cmd+Enter when typing a Git commit message.
@@ -1096,12 +1222,26 @@ export function Workspace({ initial, onLeave }: Props) {
             break
           case 'close-tab':
             if (activeRef.current) void closeTabs([activeRef.current])
+            else void leave('home')
             break
           case 'quick-open':
             setQuickOpen(true)
             break
           case 'toggle-sidebar':
             setSidebarVisible((v) => !v)
+            break
+          case 'mode-code':
+            setEditorMode('code')
+            break
+          case 'mode-visual':
+            setEditorMode('visual')
+            break
+          case 'find':
+            // The PDF and the editor handle ⌘F themselves, so this is the menu, or another field.
+            if (document.activeElement?.closest('.pdf-pane')) {
+              setShowLogs(false)
+              setPdfSearchSeq((n) => n + 1)
+            } else if (activeRef.current && manager.has(activeRef.current)) openSearchPanel(manager.view)
             break
           case 'toggle-visual':
             setEditorMode(getPrefs().editorMode === 'visual' ? 'code' : 'visual')
@@ -1123,7 +1263,7 @@ export function Workspace({ initial, onLeave }: Props) {
             setSettingsOpen(true)
             break
           case 'toggle-logs':
-            setShowLogs((v) => !v)
+            toggleLogs()
             break
           case 'toggle-outline':
             setSidebarVisible(true)
@@ -1162,9 +1302,12 @@ export function Workspace({ initial, onLeave }: Props) {
           case 'new-project':
             void leave('new')
             break
+          case 'open-pending':
+            void leave('pending')
+            break
         }
       }),
-    [active, closeTabs, compile, exportPdf, jumpNextError, leave, newFile, saveAll, setEditorMode, syncToPdf]
+    [active, closeTabs, compile, exportPdf, jumpNextError, leave, newFile, saveAll, setEditorMode, syncToPdf, toggleLogs]
   )
 
   // Window keyboard shortcuts: tab cycling (Ctrl+Tab, Cmd+Shift+[/]) & Alt+V visual toggle.
@@ -1201,16 +1344,18 @@ export function Workspace({ initial, onLeave }: Props) {
   useEffect(
     () =>
       api.onCloseRequest(() => {
-        void saveAll().finally(() => api.confirmClose())
+        api.holdClose()
+        void saveOrAsk().then((ok) => ok && api.confirmClose())
       }),
-    [saveAll]
+    [saveOrAsk]
   )
 
   // ---- Layout ------------------------------------------------------------------------------
 
   const dragSidebar = useCallback((x: number) => {
     const left = bodyRef.current?.getBoundingClientRect().left ?? 0
-    setSidebarW(Math.min(520, Math.max(170, x - left)))
+    const room = (bodyRef.current?.clientWidth ?? 0) - 2 * (MIN_PANE + SPLITTER_W)
+    setSidebarW(Math.max(MIN_SIDEBAR, Math.min(MAX_SIDEBAR, room, x - left)))
   }, [])
 
   const dragEditor = useCallback(
@@ -1219,7 +1364,7 @@ export function Workspace({ initial, onLeave }: Props) {
       if (!rect) return
       const offset = sidebarVisible ? sidebarW + SPLITTER_W : 0
       const avail = rect.width - offset - SPLITTER_W
-      setEditorFrac(Math.min(0.85, Math.max(0.15, (x - rect.left - offset) / avail)))
+      setEditorFrac(clampEditorShare((x - rect.left - offset) / avail, avail))
     },
     [sidebarVisible, sidebarW]
   )
@@ -1252,9 +1397,9 @@ export function Workspace({ initial, onLeave }: Props) {
     </button>
   )
 
-  const gridTemplateColumns = sidebarVisible
-    ? `${sidebarW}px ${SPLITTER_W}px ${editorFrac}fr ${SPLITTER_W}px ${1 - editorFrac}fr`
-    : `${editorFrac}fr ${SPLITTER_W}px ${1 - editorFrac}fr`
+  // The minimums keep both panes usable when the window shrinks after they were dragged.
+  const panes = `minmax(${MIN_PANE}px, ${editorFrac}fr) ${SPLITTER_W}px minmax(${MIN_PANE}px, ${1 - editorFrac}fr)`
+  const gridTemplateColumns = sidebarVisible ? `minmax(${MIN_SIDEBAR}px, ${sidebarW}px) ${SPLITTER_W}px ${panes}` : panes
 
   return (
     <div className="workspace">
@@ -1263,7 +1408,7 @@ export function Workspace({ initial, onLeave }: Props) {
           <button className="titlebar-btn" title="All projects" onClick={() => void leave('home')}>
             <HomeIcon size={16} />
           </button>
-          <button className={`titlebar-btn${sidebarVisible ? ' active' : ''}`} title="Toggle sidebar (⌘\)" onClick={() => setSidebarVisible((v) => !v)}>
+          <button className={`titlebar-btn${sidebarVisible ? ' active' : ''}`} title={`${sidebarVisible ? 'Hide' : 'Show'} the sidebar (⌃⌘S)`} aria-pressed={sidebarVisible} onClick={() => setSidebarVisible((v) => !v)}>
             <SidebarIcon size={16} />
           </button>
           <button className="titlebar-btn" title="Settings (⌘,)" onClick={() => setSettingsOpen(true)}>
@@ -1273,10 +1418,10 @@ export function Workspace({ initial, onLeave }: Props) {
             <TextIcon size={16} />
           </button>
         </div>
-        <div className="titlebar-title" onClick={() => setQuickOpen(true)} title="Quick Open (⌘P)" style={{ cursor: 'pointer' }}>
+        <button className="titlebar-title" onClick={() => setQuickOpen(true)} title="Go to a file or section (⌘P)">
           <LeafIcon size={15} />
           <span>{info.name}</span>
-        </div>
+        </button>
         <div className="titlebar-right">
           <span className="titlebar-meta">
             {result?.mainFile ?? info.settings.mainFile} ·{' '}
@@ -1289,14 +1434,35 @@ export function Workspace({ initial, onLeave }: Props) {
         </div>
       </header>
 
+      {result?.blockedScript && result.blockedScript.hash !== hiddenScript && (
+        <div className="conflict-banner trust-banner" role="alert">
+          <WarningIcon size={15} />
+          <span className="conflict-text">
+            This project has its own build script (<b>{result.blockedScript.file}</b>), which can run any program on your Mac. It was skipped.
+            Allow it only if you trust where the project came from.
+          </span>
+          <div className="conflict-actions">
+            <button className="btn btn-small" onClick={() => void openFile(joinPath(parentDir(result.mainFile), result.blockedScript!.file))}>
+              Show script
+            </button>
+            <button className="btn btn-small" onClick={() => setHiddenScript(result.blockedScript!.hash)}>
+              Keep skipping
+            </button>
+            <button className="btn btn-small" onClick={() => void allowScript(result.blockedScript!.hash)}>
+              Allow and recompile
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="workspace-body" ref={bodyRef} style={{ gridTemplateColumns }}>
         {sidebarVisible && (
           <>
-            <aside className="sidebar">
+            <aside className="app-sidebar">
               <nav className="sidebar-tabs">
                 {sidebarButton('files', FilesIcon, 'Files and outline')}
-                {sidebarButton('search', SearchIcon, 'Search project (⇧⌘F)')}
-                {sidebarButton('git', GitIcon, 'Source control (⇧⌘G)')}
+                {sidebarButton('search', SearchIcon, 'Find in all files (⇧⌘F)')}
+                {sidebarButton('git', GitIcon, 'Versions (⇧⌘G)')}
               </nav>
               <div className="sidebar-content" style={{ display: sidebarTab === 'files' ? 'flex' : 'none' }}>
                 <FileTree
@@ -1309,6 +1475,8 @@ export function Workspace({ initial, onLeave }: Props) {
                   onNewFile={newFile}
                   onNewFolder={newFolder}
                   onUpload={(d) => void upload(d)}
+                  onRename={rename}
+                  onDelete={remove}
                   onMove={(from, toDir) => void movePath(from, joinPath(toDir, from.split('/').pop()!)).catch(showError)}
                   onDropExternal={(d, files) => void dropExternal(d, files)}
                 />
@@ -1327,7 +1495,11 @@ export function Workspace({ initial, onLeave }: Props) {
                   <SearchPanel
                     focusSeq={searchFocus}
                     getDirtyOverrides={() => manager.dirtyContents()}
-                    beforeReplace={saveAll}
+                    beforeReplace={async () => {
+                      await saveAll()
+                      const unsaved = manager.dirtyPaths()
+                      if (unsaved.length) throw new Error(`Save or resolve ${unsaved.join(', ')} first.`)
+                    }}
                     onOpenMatch={(file, line, column, length) => void openAt(file, line, column, length)}
                     onReplaced={async (files) => {
                       for (const f of files) {
@@ -1343,7 +1515,7 @@ export function Workspace({ initial, onLeave }: Props) {
                         title: 'Replace all',
                         message: (
                           <p>
-                            Replace {count} match{count === 1 ? '' : 'es'} in {files} file{files === 1 ? '' : 's'}? Use git or Undo in each file to revert.
+                            Replace {count} match{count === 1 ? '' : 'es'} in {files} file{files === 1 ? '' : 's'}? To go back, use Undo in each file.
                           </p>
                         ),
                         confirmLabel: 'Replace all',
@@ -1362,14 +1534,15 @@ export function Workspace({ initial, onLeave }: Props) {
                     onNotify={notify}
                     onConfirmDiscard={(path, run) =>
                       setConfirm({
-                        title: 'Discard changes',
+                        title: 'Undo all changes in this file?',
                         message: (
                           <p>
-                            Discard all uncommitted changes in <b>{path}</b>? Untracked files are moved to Trash; tracked edits are reverted to HEAD.
+                            <b>{path}</b> goes back to the last version you saved here, or is removed if there is none. What it contains now is moved to the Trash.
                           </p>
                         ),
-                        confirmLabel: 'Discard',
+                        confirmLabel: 'Undo changes',
                         danger: true,
+                        focusCancel: true,
                         onConfirm: run
                       })
                     }
@@ -1399,6 +1572,9 @@ export function Workspace({ initial, onLeave }: Props) {
           onTabContextMenu={tabContextMenu}
           onResolveConflict={(p, action) => void resolveConflict(p, action)}
           onReveal={(p) => void api.revealInFinder(p)}
+          empty={info.texFiles.length === 0}
+          onUseTemplate={() => setPickTemplate(true)}
+          onCreateMain={() => void startFrom('article')}
           toolbar={
             <EditorToolbar
               manager={manager}
@@ -1421,11 +1597,11 @@ export function Workspace({ initial, onLeave }: Props) {
           pdfSearchSeq={pdfSearchSeq}
           draftMode={Boolean(info.settings.draftMode)}
           onCompile={() => void compile()}
-          onStop={() => void api.stopCompile()}
+          onStop={stopCompile}
           onClearCache={() => void clearCache()}
           onOpenSettings={() => setSettingsOpen(true)}
           onSavePdfNow={() => void savePdfNow()}
-          onToggleLogs={() => setShowLogs((v) => !v)}
+          onToggleLogs={toggleLogs}
           onJump={jumpTo}
           onOpenExternal={() => void api.openPdfExternally().catch(showError)}
           onSyncToPdf={() => void syncToPdf()}
@@ -1445,12 +1621,11 @@ export function Workspace({ initial, onLeave }: Props) {
         result={result}
         onOpenWordCount={() => void saveAll().then(() => setWordCountOpen(true))}
         onOpenSettings={() => setSettingsOpen(true)}
-        onToggleLogs={() => setShowLogs((v) => !v)}
+        onToggleLogs={toggleLogs}
         onSetSpellLanguage={handleSetSpellLanguage}
       />
 
       {prompt && <PromptDialog req={prompt} onClose={() => setPrompt(null)} />}
-      {confirm && <ConfirmDialog req={confirm} onClose={() => setConfirm(null)} />}
       {menu && <ContextMenu req={menu} onClose={() => setMenu(null)} />}
       {quickOpen && (
         <QuickOpen
@@ -1465,9 +1640,27 @@ export function Workspace({ initial, onLeave }: Props) {
       )}
       {wordCountOpen && <WordCountDialog onClose={() => setWordCountOpen(false)} />}
       {diffPath && <DiffDialog path={diffPath} onClose={() => setDiffPath(null)} />}
+      {pickTemplate && (
+        <TemplateDialog
+          title="Start from a template"
+          confirmLabel="Use this template"
+          onClose={() => setPickTemplate(false)}
+          onPick={(id) => {
+            setPickTemplate(false)
+            void startFrom(id)
+          }}
+        />
+      )}
+      {/* Last, so a question about unsaved work is always on top. */}
+      {confirm && <ConfirmDialog req={confirm} onClose={() => setConfirm(null)} />}
       {toast && (
         <div className="toast" role="alert" onClick={() => setToast(null)}>
-          {toast}
+          {toast.message}
+          {toast.action && (
+            <button className="toast-action" onClick={toast.action.run}>
+              {toast.action.label}
+            </button>
+          )}
         </div>
       )}
     </div>

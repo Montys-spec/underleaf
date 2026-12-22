@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { LspOptions, LspStatus } from '@shared/types'
-import { META_DIR } from './project'
-import { findExecutable, runTool, TOOL_ENV } from './tools'
+import { SERVER_EXIT, type LspOptions, type LspStatus } from '../shared/types.ts'
+import { META_DIR } from './project.ts'
+import { findExecutable, runTool, TOOL_ENV } from './tools.ts'
 
 /**
  * Runs texlab for the open project and relays LSP messages to the renderer.
@@ -16,8 +17,13 @@ export class TexlabBridge {
   private root = ''
   private auxDir = ''
 
+  /**
+   * `stubDir` receives a do-nothing latexmk. texlab asks latexmk for its settings, which would
+   * run the project's latexmkrc; Underleaf already tells texlab where the build files are.
+   */
   constructor(
     private bundledDir: string | undefined,
+    private stubDir: string,
     private toRenderer: (message: string) => void
   ) {}
 
@@ -30,18 +36,26 @@ export class TexlabBridge {
     if (!exe) return { available: false, error: 'texlab is not installed. Install it with: brew install texlab' }
     const version = (await runTool(exe, ['--version'], { cwd: root, timeout: 5000 })).stdout.trim().replace(/^texlab\s*/, '')
 
-    const child = spawn(exe, [], { cwd: root, env: TOOL_ENV, stdio: ['pipe', 'pipe', 'pipe'] })
+    await fs.mkdir(this.stubDir, { recursive: true })
+    await fs.writeFile(path.join(this.stubDir, 'latexmk'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    const env = { ...TOOL_ENV, PATH: `${this.stubDir}:${TOOL_ENV.PATH}` }
+    const child = spawn(exe, [], { cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'] })
     this.child = child
     this.buffer = Buffer.alloc(0)
     child.stdout.on('data', (chunk: Buffer) => this.receive(chunk))
     child.stderr.on('data', () => {
       // texlab logs to stderr; nothing actionable for the user.
     })
-    child.on('exit', () => {
-      if (this.child === child) this.child = undefined
-    })
-    child.on('error', () => {
-      if (this.child === child) this.child = undefined
+    // stop() clears `child` first, so reaching this with the same child means it crashed.
+    const gone = () => {
+      if (this.child !== child) return
+      this.child = undefined
+      this.toRenderer(JSON.stringify({ jsonrpc: '2.0', method: SERVER_EXIT }))
+    }
+    child.on('exit', gone)
+    child.on('error', gone)
+    child.stdin.on('error', () => {
+      // Writing to a server that just died; the exit handler deals with it.
     })
     return { available: true, version }
   }

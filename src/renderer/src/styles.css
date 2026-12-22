@@ -6,20 +6,26 @@
   --border: #e1e4e8;
   --border-strong: #cdd2d8;
   --text: #1f2933;
-  --text-muted: #66727f;
-  --text-faint: #98a2ad;
+  --text-muted: #5b6774;
+  --text-faint: #67737f;
   --chrome: #1c2430;
   --chrome-2: #283240;
   --chrome-text: #e6ebf1;
   --chrome-muted: #9aa7b6;
   --accent: #138a4c;
-  --accent-hover: #0f7840;
+  /* Green as a text colour, and behind white text; both need more contrast than a line or an icon. */
+  --accent-text: #0f7840;
+  --accent-solid: #128548;
+  --accent-solid-hover: #0f7840;
+  --accent-solid-busy: #3a7f5c;
   --accent-soft: #e5f4ec;
   --select: #e3edf9;
   --select-strong: #cfe0f7;
   --error: #c9302c;
+  --error-solid: #c9302c;
   --error-soft: #fdecea;
-  --warning: #b77900;
+  --warning: #8f5f00;
+  --warning-badge-text: #ffffff;
   --warning-soft: #fff6dc;
   --info: #2f6eb5;
   --info-soft: #e8f0fa;
@@ -50,19 +56,22 @@
   --border-strong: #3a4452;
   --text: #dfe5ec;
   --text-muted: #9aa6b4;
-  --text-faint: #6c7886;
+  --text-faint: #8793a1;
   --chrome: #0f1318;
   --chrome-2: #1f2630;
   --chrome-text: #e6ebf1;
   --chrome-muted: #8a97a6;
   --accent: #23a35f;
-  --accent-hover: #1d8f53;
+  --accent-text: #3cb878;
+  --accent-solid: #1b8049;
+  --accent-solid-hover: #19754a;
   --accent-soft: rgba(35, 163, 95, 0.15);
   --select: rgba(88, 150, 230, 0.18);
   --select-strong: rgba(88, 150, 230, 0.32);
   --error: #f0716b;
   --error-soft: rgba(240, 113, 107, 0.13);
   --warning: #e3b341;
+  --warning-badge-text: #2a1f00;
   --warning-soft: rgba(227, 179, 65, 0.12);
   --info: #6aa7ec;
   --info-soft: rgba(106, 167, 236, 0.12);
@@ -117,6 +126,29 @@ select {
   font: inherit;
 }
 
+/* The keyboard focus looks the same everywhere; clicking with the mouse does not show it. */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+input:not([type='checkbox']):focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline-offset: -1px;
+}
+.titlebar :focus-visible {
+  outline-color: #4cc38a;
+}
+/* Containers that only hold the focus for the keyboard. */
+[tabindex='-1']:focus-visible {
+  outline: none;
+}
+
+kbd {
+  font: inherit;
+  color: var(--text-faint);
+}
+
 /* ---- Buttons ---------------------------------------------------------------------------- */
 
 .btn {
@@ -128,6 +160,8 @@ select {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--bg);
+  color: var(--text);
+  text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -135,16 +169,16 @@ select {
   background: var(--bg-subtle);
 }
 .btn-primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
   color: #fff;
 }
 .btn-primary:hover {
-  background: var(--accent-hover);
+  background: var(--accent-solid-hover);
 }
 .btn-danger {
-  background: var(--error);
-  border-color: var(--error);
+  background: var(--error-solid);
+  border-color: var(--error-solid);
   color: #fff;
 }
 .btn-danger:hover {
@@ -191,7 +225,8 @@ select {
 .titlebar {
   -webkit-app-region: drag;
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: 1fr minmax(0, auto) 1fr;
+  gap: 12px;
   align-items: center;
   height: 42px;
   padding: 0 12px 0 84px;
@@ -225,8 +260,27 @@ select {
   display: flex;
   align-items: center;
   gap: 7px;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
   font-weight: 600;
   font-size: 13.5px;
+  cursor: pointer;
+}
+.titlebar-title:hover {
+  background: var(--chrome-2);
+}
+.titlebar-title span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.titlebar-title svg {
+  flex-shrink: 0;
 }
 .titlebar-title svg {
   color: #4cc38a;
@@ -237,6 +291,7 @@ select {
 .titlebar-meta {
   color: var(--chrome-muted);
   font-size: 12px;
+  white-space: nowrap;
 }
 
 /* ---- Layout ------------------------------------------------------------------------------- */
@@ -327,6 +382,9 @@ select {
   background: var(--accent-soft);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
+.tree-row:focus-visible {
+  outline-offset: -2px;
+}
 .tree-chevron {
   display: grid;
   place-items: center;
@@ -396,6 +454,18 @@ select {
   cursor: pointer;
   white-space: nowrap;
   position: relative;
+  flex-shrink: 0;
+  max-width: 220px;
+}
+.tab > svg {
+  flex-shrink: 0;
+}
+.tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tab:focus-visible {
+  outline-offset: -2px;
 }
 .tab:hover {
   background: var(--bg-sunken);
@@ -486,7 +556,27 @@ select {
   align-items: center;
   justify-content: center;
   gap: 10px;
+  padding: 24px;
   color: var(--text-muted);
+  text-align: center;
+}
+.editor-placeholder p {
+  margin: 0;
+}
+.editor-placeholder h2 {
+  margin: 0;
+  font-size: 17px;
+  color: var(--text);
+}
+.placeholder-leaf {
+  color: var(--accent);
+}
+.placeholder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
 }
 .image-preview {
   position: absolute;
@@ -513,19 +603,43 @@ select {
 .pdf-header {
   background: var(--bg-subtle);
   padding-left: 8px;
+  gap: 5px;
+}
+.pdf-header > * {
+  flex-shrink: 0;
+}
+.pdf-header > .spacer {
+  flex-shrink: 1;
+}
+/* A note beside the page number gives way before any button does. */
+.pdf-header > .pdf-outdated {
+  padding: 2px 5px;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .btn-compile {
   height: 28px;
-  background: var(--accent);
-  border-color: var(--accent);
+  min-width: 0;
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
   color: #fff;
   font-weight: 600;
 }
+.btn-compile > svg,
+.btn-compile > .spinner {
+  flex-shrink: 0;
+}
+.btn-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .btn-compile:hover {
-  background: var(--accent-hover);
+  background: var(--accent-solid-hover);
 }
 .btn-compile.compiling {
-  background: #3d9b6b;
+  background: var(--accent-solid-busy);
 }
 .spinner {
   width: 12px;
@@ -557,10 +671,11 @@ select {
   text-align: center;
 }
 .badge-error {
-  background: var(--error);
+  background: var(--error-solid);
 }
 .badge-warning {
   background: var(--warning);
+  color: var(--warning-badge-text);
 }
 .zoom-controls {
   display: flex;
@@ -711,13 +826,18 @@ select {
   color: var(--text-faint);
   font-size: 12px;
 }
-.log-clean {
+.log-clean,
+.log-none {
   padding: 20px;
   border-radius: var(--radius);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   text-align: center;
   font-weight: 500;
+}
+.log-none {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
 }
 .log-list {
   list-style: none;
@@ -736,7 +856,7 @@ select {
   cursor: pointer;
 }
 .log-entry.clickable:hover {
-  filter: brightness(0.97);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
 }
 .log-error {
   background: var(--error-soft);
@@ -779,6 +899,10 @@ select {
   font-size: 12px;
   white-space: nowrap;
 }
+.log-hint {
+  margin: 4px 0 0 22px;
+  color: var(--text);
+}
 .log-context {
   margin: 6px 0 0 22px;
   padding: 6px 8px;
@@ -787,6 +911,30 @@ select {
   font: 11.5px/1.5 var(--mono);
   white-space: pre-wrap;
   word-break: break-all;
+}
+.setup-card {
+  max-width: 460px;
+  margin: 8vh auto 16px;
+  padding: 22px 24px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-subtle);
+}
+.setup-card h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+}
+.setup-card p {
+  margin: 0 0 10px;
+}
+.setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0;
+}
+.setup-card .hint {
+  margin: 0;
 }
 .raw-toggle {
   margin-top: 14px;
@@ -839,11 +987,16 @@ select {
 .modal-body p {
   margin: 0;
 }
+/* Stays in view when a long dialog scrolls in a low window. */
 .modal-actions {
+  position: sticky;
+  bottom: -20px;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 18px;
+  margin: 6px -20px -20px;
+  padding: 12px 20px 20px;
+  background: var(--bg);
 }
 .field {
   display: flex;
@@ -863,12 +1016,6 @@ select {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--bg);
-  outline: none;
-}
-.field input:focus,
-.field select:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .hint {
   margin: 0;
@@ -900,8 +1047,11 @@ select {
   text-align: left;
   cursor: pointer;
 }
-.menu-item:hover:not(:disabled) {
+.menu-item:hover:not(:disabled),
+.menu-item:focus-visible,
+.context-menu .menu-item:focus {
   background: var(--select);
+  outline: none;
 }
 .menu-item:disabled {
   color: var(--text-faint);
@@ -919,16 +1069,31 @@ select {
 .toast {
   position: fixed;
   left: 50%;
-  bottom: 24px;
+  bottom: 40px;
   z-index: 70;
+  display: flex;
+  align-items: center;
+  gap: 14px;
   transform: translateX(-50%);
-  max-width: 560px;
+  max-width: min(560px, calc(100vw - 32px));
   padding: 10px 16px;
   border-radius: 8px;
   background: var(--chrome);
   color: var(--chrome-text);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+  box-shadow: 0 0 0 1px var(--chrome-2), 0 8px 28px rgba(0, 0, 0, 0.25);
   cursor: pointer;
+}
+.toast-action {
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #6fd6a3;
+  font-weight: 600;
+  cursor: pointer;
+}
+.toast-action:hover {
+  text-decoration: underline;
 }
 
 /* ---- Welcome ------------------------------------------------------------------------------ */
@@ -999,7 +1164,7 @@ select {
 }
 .recent-list button {
   display: grid;
-  grid-template-columns: 18px auto 1fr auto;
+  grid-template-columns: 18px fit-content(55%) 1fr auto;
   align-items: center;
   gap: 10px;
   width: 100%;
@@ -1009,6 +1174,9 @@ select {
   text-align: left;
   cursor: pointer;
 }
+.recent-list button:focus-visible {
+  outline-offset: -2px;
+}
 .recent-list button:hover {
   background: var(--select);
 }
@@ -1017,6 +1185,9 @@ select {
 }
 .recent-name {
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .recent-path {
   color: var(--text-faint);
@@ -1030,9 +1201,37 @@ select {
   font-size: 12px;
 }
 
+.latex-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 18px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.latex-note > svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.latex-note.missing {
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--warning-soft);
+  color: var(--text);
+  font-size: 13px;
+}
+.latex-note.missing > svg {
+  color: var(--warning);
+}
+.latex-note p {
+  flex: 1;
+  margin: 0;
+}
+
 /* ---- Sidebar ------------------------------------------------------------------------------ */
 
-.sidebar {
+.app-sidebar {
   display: flex;
   flex-direction: column;
   background: var(--bg-subtle);
@@ -1120,6 +1319,11 @@ select {
   cursor: pointer;
   color: var(--text);
 }
+.outline-item:focus-visible,
+.search-match:focus-visible,
+.search-file-header:focus-visible {
+  outline-offset: -2px;
+}
 .outline-item:hover {
   background: var(--bg-sunken);
 }
@@ -1160,10 +1364,6 @@ select {
   border-radius: 5px;
   background: var(--bg);
   color: var(--text);
-  outline: none;
-}
-.search-input-row input:focus {
-  border-color: var(--accent);
 }
 .search-toggle {
   width: 28px;
@@ -1298,10 +1498,6 @@ select {
   background: var(--bg);
   color: var(--text);
   font: inherit;
-  outline: none;
-}
-.git-message:focus {
-  border-color: var(--accent);
 }
 .git-commit {
   margin-top: 6px;
@@ -1320,35 +1516,30 @@ select {
   margin: 0;
   padding: 0;
 }
-.git-changes button {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  gap: 6px;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: 4px;
-  background: none;
-  cursor: pointer;
-  text-align: left;
-}
-.git-changes button:hover {
-  background: var(--bg-sunken);
-}
 .git-path {
-  flex: 1;
+  flex-shrink: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.git-dir {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+  font-size: 11.5px;
+}
 .git-status {
-  font: 700 11px var(--mono);
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
 }
 .git-status.modified {
   color: var(--warning);
 }
 .git-status.added {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .git-status.deleted {
   color: var(--error);
@@ -1419,9 +1610,29 @@ code {
   background: var(--bg);
   box-shadow: var(--shadow);
 }
+.menu-anchor {
+  position: relative;
+}
+.dropdown-menu.align-right {
+  left: auto;
+  right: 0;
+  min-width: 250px;
+}
 .dropdown-menu .menu-item {
   display: flex;
   align-items: center;
+}
+.menu-item kbd {
+  margin-left: auto;
+  padding-left: 16px;
+}
+.menu-zoom {
+  display: flex;
+  align-items: center;
+  padding: 2px 6px 2px 30px;
+}
+.menu-zoom > span:first-child {
+  flex: 1;
 }
 .menu-check {
   display: inline-grid;
@@ -1449,8 +1660,11 @@ code {
 
 .settings-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 24px;
+}
+.field select {
+  width: 100%;
 }
 .settings-grid h3 {
   margin: 0 0 12px;
@@ -1488,7 +1702,7 @@ code {
 }
 .lsp-status.ok {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .lsp-status.off {
   background: var(--warning-soft);
@@ -1533,7 +1747,7 @@ code {
   padding: 14px;
   border-radius: 8px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 14px;
   text-align: center;
 }
@@ -1576,7 +1790,7 @@ code {
 }
 .diff-view .add {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .diff-view .del {
   background: var(--error-soft);
@@ -1610,11 +1824,6 @@ code {
   border-bottom: 1px solid var(--border);
   background: var(--bg);
   flex-shrink: 0;
-  overflow-x: auto;
-  overflow-y: visible;
-}
-.editor-toolbar::-webkit-scrollbar {
-  height: 0;
 }
 .mode-switch {
   display: flex;
@@ -1670,7 +1879,14 @@ code {
   font-family: 'KaTeX_Main', Georgia, serif;
   font-style: italic;
 }
+/* The style menu gives way when the pane gets very narrow. */
+.tb-group.tb-group-select {
+  flex-shrink: 1;
+  min-width: 0;
+}
 .tb-select {
+  width: 116px;
+  min-width: 0;
   height: 28px;
   padding: 0 6px;
   border: 1px solid var(--border);
@@ -1679,19 +1895,43 @@ code {
   color: var(--text);
   font-size: 12px;
 }
-.tb-popover-anchor {
+.tb-anchor {
   position: relative;
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.tb-insert {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: auto;
+  padding: 0 6px;
+  color: var(--text);
 }
 .tb-popover {
-  position: fixed;
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
   z-index: 45;
-  margin-top: 34px;
   min-width: 230px;
+  max-width: 340px;
   padding: 4px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg);
   box-shadow: var(--shadow);
+}
+.menu-icon {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  color: var(--text-muted);
+}
+.menu-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tb-popover .hint {
   padding: 4px 10px;
@@ -1788,6 +2028,10 @@ code {
 .cm-v-h4 {
   font-size: 1.06em;
 }
+.cm-v-h-rule {
+  border-bottom: 1px solid var(--text-muted);
+  margin-bottom: 0.35em;
+}
 .cm-v-h5,
 .cm-v-h6 {
   font-size: 1em;
@@ -1860,7 +2104,7 @@ code {
 }
 .cm-v-cite {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: color-mix(in srgb, var(--accent) 78%, var(--text));
 }
 .cm-v-cite::before {
   content: '[';
@@ -1916,6 +2160,10 @@ code {
 .cm-v-bullet.custom {
   color: var(--text);
 }
+.cm-v-bullet.term {
+  padding-right: 0.6em;
+  font-weight: 700;
+}
 .cm-v-env-label {
   padding: 10px 0 2px;
   font-family: var(--visual-ui);
@@ -1946,17 +2194,12 @@ code {
   padding: 0 2.5em !important;
   font-size: 0.95em;
 }
-.cm-v-env-source {
-  color: var(--text-faint);
-  font-family: var(--mono);
-  font-size: 0.82em;
-}
 .cm-v-titlepage-edge {
   display: flex;
   align-items: center;
   gap: 10px;
   margin: 6px 0 18px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font: 600 10px/1 var(--visual-ui);
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -1981,13 +2224,142 @@ code {
 .cm-v-center {
   text-align: center;
 }
+.cm-v-left {
+  text-align: left;
+}
+.cm-v-space {
+  display: inline-block;
+}
+/* \hfill: the rest of the line sits at the right margin. */
+.cm-v-row {
+  display: flow-root;
+}
+.cm-v-fill {
+  float: right;
+  text-align: right;
+}
+/* Colours from \textcolor, shifted in lightness so they stay readable on the page. */
+.cm-v-color {
+  color: var(--tex-color);
+  color: oklch(from var(--tex-color) min(l, 0.56) c h);
+}
+:root[data-theme='dark'] .cm-v-color {
+  color: oklch(from var(--tex-color) max(l, 0.74) c h);
+}
+.cm-v-super {
+  vertical-align: super;
+  font-size: 0.75em;
+  line-height: 1;
+}
+.cm-v-sub {
+  vertical-align: sub;
+  font-size: 0.75em;
+  line-height: 1;
+}
+.cm-v-upper {
+  text-transform: uppercase;
+}
+/* Markup in view inside text: quiet, so the text around it stays readable. */
+.cm-v-src {
+  color: var(--text-muted);
+  font: 400 0.86em var(--mono);
+  font-variant: normal;
+  text-transform: none;
+  text-decoration: none;
+}
+/* Token colours are for code; on the page they would tint numbers and words at random. */
+.cm-visual .cm-line:not(.cm-v-preamble-line, .cm-v-source-line) span[class^='ͼ'] {
+  color: inherit;
+  font-style: inherit;
+}
+.cm-v-source-line {
+  font-family: var(--mono);
+  font-size: 0.86em;
+}
+.cm-v-macro {
+  cursor: pointer;
+  white-space: normal;
+}
+.cm-v-macro.wide {
+  display: inline-block;
+  width: 100%;
+}
+.cm-v-macro .cm-v-table {
+  width: 100%;
+  margin: 0;
+  font-size: 1em;
+}
+.cm-v-macro .cm-v-table td {
+  padding: 0 1em 0 0;
+}
+.cm-v-macro .cm-v-table td:last-child:not(:first-child) {
+  padding: 0;
+  white-space: nowrap;
+}
+.cm-v-tag {
+  margin-right: 0.6em;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--bg-sunken);
+  color: var(--text-muted);
+  font: 0.72em/1.6 var(--mono);
+  vertical-align: 0.08em;
+}
+.cm-v-sep {
+  margin: 0 0.5em;
+  color: var(--text-muted);
+}
+.cm-v-contents {
+  margin: 10px 0;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: 12.5px var(--visual-ui);
+  cursor: pointer;
+}
+.cm-v-contents:hover {
+  border-color: var(--border-strong);
+}
+.cm-v-contents span {
+  float: right;
+  color: var(--text-muted);
+}
+.cm-v-letter-head {
+  width: fit-content;
+  margin: 0 0 1.6em auto;
+}
+.cm-v-letter-head div + div {
+  margin-top: 1em;
+}
+.cm-visual .cm-line.cm-v-letter {
+  padding-top: 0.9em;
+}
+/* The letter class sets these on the right half of the page. */
+.cm-visual .cm-line.cm-v-letter-closing,
+.cm-v-letter-signature {
+  padding-left: 50%;
+}
+.cm-v-letter-signature {
+  padding-top: 2.4em;
+}
+.cm-v-raw {
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 0.86em;
+}
 .cm-v-rule-wrap {
   padding: 8px 0;
   cursor: pointer;
 }
 .cm-v-rule {
-  border: 0;
-  border-top: 1px solid var(--border-strong);
+  display: inline-block;
+  max-width: 100%;
+  border-top: 1px solid var(--text-muted);
+}
+.cm-v-rule-wrap .cm-v-rule {
+  display: block;
+}
+.cm-v-center .cm-v-rule-wrap .cm-v-rule {
   margin: 0 auto;
 }
 .cm-v-include {
@@ -2039,7 +2411,7 @@ code {
   background: transparent;
   padding: 2px 6px;
   border-radius: 4px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font: 11px var(--mono);
   cursor: pointer;
 }
@@ -2067,7 +2439,7 @@ code {
   color: var(--text-muted);
 }
 .cm-v-dim {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-weight: 400;
   font-size: 0.6em;
 }
@@ -2145,6 +2517,15 @@ code {
   border-radius: 3px;
   background: #fff;
 }
+.cm-v-float-note {
+  margin: 6px 0;
+  font-size: 0.86em;
+}
+.cm-v-drawing {
+  margin: 12px 0;
+  text-align: center;
+  cursor: pointer;
+}
 .cm-v-image-missing {
   padding: 18px;
   border: 1px dashed var(--border-strong);
@@ -2166,6 +2547,15 @@ code {
   padding: 4px 14px;
   text-align: left;
   vertical-align: top;
+}
+.cm-v-table.nested {
+  display: inline-table;
+  margin: 0;
+  font-size: 1em;
+}
+.cm-v-table tr .cm-v-table.nested tr td {
+  padding: 0 8px 0 0;
+  border: 0;
 }
 .cm-v-table.borderless td {
   padding: 3px 12px;
@@ -2203,7 +2593,7 @@ code {
   text-align: right;
 }
 .cm-v-comment {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font: italic 0.78em var(--visual-ui);
 }
 .cm-v-comment.divider {
@@ -2213,7 +2603,7 @@ code {
   font: 600 10px/1.2 var(--visual-ui);
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 .cm-v-comment.rule {
   display: none;
@@ -2227,7 +2617,7 @@ code {
   padding-bottom: 2px;
 }
 .cm-v-comment-source {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-family: var(--mono);
   font-size: 0.84em;
 }
@@ -2236,7 +2626,7 @@ code {
   align-items: center;
   gap: 10px;
   width: 100%;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font: 500 10px/1 var(--visual-ui);
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -2269,7 +2659,7 @@ code {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 0;
+  flex-shrink: 0;
 }
 .status-item {
   display: inline-flex;
@@ -2323,15 +2713,25 @@ code {
 
 /* ---- Conflict banner ---------------------------------------------------------------------- */
 
+.pdf-outdated {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--warning-soft);
+  color: var(--text);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .conflict-banner {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 12px;
+  gap: 8px 12px;
+  padding: 9px 12px;
   background: var(--warning-soft);
   border-bottom: 1px solid var(--border);
   color: var(--text);
-  font-size: 12px;
+  font-size: 12.5px;
+  flex-shrink: 0;
   flex-wrap: wrap;
 }
 .conflict-banner svg {
@@ -2340,7 +2740,8 @@ code {
 }
 .conflict-text {
   flex: 1;
-  min-width: 180px;
+  min-width: 240px;
+  text-wrap: pretty;
 }
 .conflict-actions {
   display: flex;
@@ -2406,6 +2807,9 @@ code {
   cursor: pointer;
   text-align: left;
 }
+.quick-open-item > svg {
+  flex-shrink: 0;
+}
 .quick-open-item.selected {
   background: var(--select-strong);
 }
@@ -2457,7 +2861,6 @@ code {
   color: var(--text);
   font-size: 11.5px;
   text-align: center;
-  outline: none;
 }
 .pdf-search-bar {
   display: flex;
@@ -2477,10 +2880,6 @@ code {
   border-radius: 5px;
   background: var(--bg);
   color: var(--text);
-  outline: none;
-}
-.pdf-search-bar input:focus {
-  border-color: var(--accent);
 }
 .pdf-search-count {
   font-size: 11.5px;
@@ -2518,9 +2917,16 @@ code {
 }
 .outline-header-row .outline-header {
   flex: 1;
+  min-width: 0;
+}
+.outline-header .pane-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .outline-scope {
   display: inline-flex;
+  flex-shrink: 0;
   border: 1px solid var(--border);
   border-radius: 5px;
   overflow: hidden;
@@ -2577,7 +2983,9 @@ code {
   flex: 1;
   min-width: 0;
   display: flex;
-  align-items: center;
+  align-items: baseline;
+  gap: 6px;
+  overflow: hidden;
   border: 0;
   background: none;
   padding: 4px 6px;
@@ -2585,14 +2993,17 @@ code {
   text-align: left;
 }
 .git-row-btn {
-  width: 22px;
+  width: 0;
   height: 22px;
-  opacity: 0;
+  padding: 0;
   flex-shrink: 0;
+  overflow: hidden;
+  opacity: 0;
 }
 .git-change-row:hover .git-row-btn,
-.git-row-btn:focus-visible {
+.git-change-row:focus-within .git-row-btn {
   opacity: 1;
+  width: 22px;
 }
 
 
@@ -2665,4 +3076,33 @@ code {
   gap: 4px;
   font-size: 12px;
   padding: 5px 8px;
+}
+
+/* ---- Keyboard shortcuts --------------------------------------------------------------------- */
+
+.shortcuts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 32px;
+}
+.shortcuts h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+.shortcuts dl {
+  margin: 0;
+}
+.shortcuts dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border);
+}
+.shortcuts dd {
+  margin: 0;
+  white-space: nowrap;
+}
+.shortcuts kbd {
+  color: var(--text-muted);
 }

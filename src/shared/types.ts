@@ -69,12 +69,34 @@ export interface LogEntry {
   line?: number
   /** Extra context lines from the log, e.g. the `l.12 ...` excerpt. */
   context?: string
+  /** One plain sentence on what the message means and what to do about it. */
+  hint?: string
+}
+
+/** A latexmk configuration file that belongs to the project; it is a program latexmk runs. */
+export interface BuildScript {
+  file: string
+  /** Identifies the exact content, so a changed file has to be allowed again. */
+  hash: string
+}
+
+/** What the user allows for the open project. Hashes name the exact content that was shown. */
+export interface TrustGrant {
+  rc?: string
+  git?: string
+  shellEscape?: boolean
 }
 
 export interface CompileResult {
   status: 'success' | 'failure' | 'cancelled'
-  /** True when a PDF exists after this run (it may still contain errors). */
+  /** True when this run made a PDF (it may still contain errors). */
   hasPdf: boolean
+  /** True when this run made none, but the PDF of an earlier build can still be shown. */
+  pdfOutdated?: boolean
+  /** True when no LaTeX installation was found. */
+  missingTex?: boolean
+  /** Project files the build read, relative to the project root. */
+  inputs?: string[]
   pdfPath?: string
   entries: LogEntry[]
   rawLog: string
@@ -87,6 +109,8 @@ export interface CompileResult {
   compiler: ResolvedCompiler
   /** Where the PDF was copied next to its source, relative to the project root. */
   savedPdf?: string
+  /** The project's own build script, when it was skipped because it has not been allowed yet. */
+  blockedScript?: BuildScript
 }
 
 export interface SyncTexBox {
@@ -138,6 +162,8 @@ export interface SearchFileResult {
 
 export interface GitChange {
   path: string
+  /** The previous name, for a staged rename. */
+  from?: string
   /** Two-letter porcelain status, e.g. ' M', '??', 'A '. */
   status: string
 }
@@ -158,6 +184,8 @@ export interface GitStatus {
   hasRemote: boolean
   ahead: number
   behind: number
+  /** Set when the repository brings commands of its own that have not been allowed yet; nothing else is filled in then. */
+  untrusted?: { names: string[]; hash: string }
 }
 
 export interface LabelSymbol {
@@ -192,6 +220,9 @@ export interface LspStatus {
   error?: string
 }
 
+/** Notification sent to the page when texlab stops unexpectedly. */
+export const SERVER_EXIT = 'underleaf/serverExit'
+
 export interface LspOptions {
   /** Run chktex style checks when files are opened and saved. */
   chktex: boolean
@@ -199,7 +230,7 @@ export interface LspOptions {
 
 export type ThemePreference = 'system' | 'light' | 'dark'
 
-export type FsChangeEvent = { kind: 'tree' } | { kind: 'file'; path: string }
+export type FsChangeEvent = { kind: 'tree'; paths: string[] } | { kind: 'file'; path: string }
 
 export interface UnderleafApi {
   getRecentProjects(): Promise<RecentProject[]>
@@ -210,10 +241,16 @@ export interface UnderleafApi {
   getInitialProject(): Promise<ProjectInfo | null>
   closeProject(): Promise<void>
   refreshProject(): Promise<ProjectInfo>
+  /** Adds a template's files to the open project, which must not have any LaTeX files yet. */
+  addTemplate(templateId: string): Promise<ProjectInfo>
 
   readFile(path: string): Promise<string>
   readBinary(path: string): Promise<Uint8Array>
-  writeFile(path: string, content: string): Promise<void>
+  /**
+   * Saves a file of the project at `root`; refused when another project is open by now.
+   * `base` is the text the edits started from: if the file on disk differs, nothing is written.
+   */
+  writeFile(root: string, path: string, content: string, base?: string): Promise<'saved' | 'conflict'>
   createFile(path: string): Promise<void>
   createFolder(path: string): Promise<void>
   renamePath(from: string, to: string): Promise<void>
@@ -224,6 +261,10 @@ export interface UnderleafApi {
   revealInFinder(path: string): Promise<void>
 
   saveSettings(settings: ProjectSettings): Promise<ProjectSettings>
+  /** Allows the open project to run its own build script or git commands. */
+  trustProject(grant: TrustGrant): Promise<void>
+  /** Whether the LaTeX tools needed to make PDFs are installed. */
+  hasLatex(): Promise<boolean>
   /** Builds `activeFile` if it is a complete document (or names its root), else the main file. */
   compile(activeFile?: string, savePdf?: boolean): Promise<CompileResult>
   stopCompile(): Promise<void>
@@ -235,7 +276,7 @@ export interface UnderleafApi {
   openPdfExternally(): Promise<void>
   exportPdf(): Promise<string | null>
   /** Atomically copies the compiled PDF next to its `.tex` source file on demand. */
-  savePdfNow(): Promise<{ path: string }>
+  savePdfNow(): Promise<{ path: string; outdated: boolean }>
   syncForward(file: string, line: number, column: number): Promise<SyncTexBox[]>
   syncInverse(page: number, x: number, y: number): Promise<SyncTexSource | null>
   onCompileStage(cb: (stage: CompileStageEvent) => void): () => void
@@ -274,7 +315,11 @@ export interface UnderleafApi {
   onFsChange(cb: (e: FsChangeEvent) => void): () => void
   onMenu(cb: (command: MenuCommand) => void): () => void
   onCloseRequest(cb: () => void): () => void
+  /** Tells the app the page is handling the close, so it is not forced after a timeout. */
+  holdClose(): void
   confirmClose(): void
+  /** Asks the window to close; open files are saved first. */
+  closeWindow(): void
 }
 
 export type MenuCommand =
@@ -290,7 +335,7 @@ export type MenuCommand =
   | 'zoom-in'
   | 'zoom-out'
   | 'zoom-fit'
-  | 'reload-project'
+  | 'open-pending'
   | 'word-count'
   | 'search'
   | 'export-pdf'
@@ -303,3 +348,7 @@ export type MenuCommand =
   | 'prev-error'
   | 'pdf-search'
   | 'git'
+  | 'find'
+  | 'mode-code'
+  | 'mode-visual'
+  | 'shortcuts'
