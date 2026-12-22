@@ -613,6 +613,7 @@ kbd {
 }
 /* A note beside the page number gives way before any button does. */
 .pdf-header > .pdf-outdated {
+  padding: 2px 5px;
   flex-shrink: 1;
   min-width: 0;
   overflow: hidden;
