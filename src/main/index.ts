@@ -10,6 +10,7 @@ import { atomicCopyFile, atomicWriteFile, Project } from './project'
 import { projectOutline, projectPreambleContext, projectSymbols, replaceInProject, searchProject, wordCount } from './projectTools'
 import { SpellService } from './spell'
 import { forwardSearch, inverseSearch } from './synctex'
+import { readTextFile } from './textFile'
 import { getTemplate, listTemplates } from './templates'
 
 // Register custom scheme for streaming compiled PDFs directly to pdf.js without cloning buffers over IPC.
@@ -282,7 +283,7 @@ function registerIpc(): void {
   ipcMain.handle('project:refresh', () => requireProject().info())
   ipcMain.handle('project:saveSettings', (_e, s: ProjectSettings) => requireProject().saveSettings(s))
 
-  ipcMain.handle('fs:read', (_e, rel: string) => fs.readFile(requireProject().resolve(rel), 'utf8'))
+  ipcMain.handle('fs:read', (_e, rel: string) => readTextFile(requireProject().resolve(rel)))
   ipcMain.handle('fs:readBinary', async (_e, rel: string) => new Uint8Array(await fs.readFile(requireProject().resolve(rel))))
   // `root` names the project the text was edited in, so a late save can never land in a
   // same-named file of a project that was opened in the meantime.

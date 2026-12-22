@@ -1,8 +1,8 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { GitStatus } from '@shared/types'
-import { atomicWriteFile } from './project'
-import { findExecutable, runTool } from './tools'
+import type { GitStatus } from '../shared/types.ts'
+import { atomicWriteFile } from './project.ts'
+import { findExecutable, runTool } from './tools.ts'
 
 const EMPTY_TREE_HASH = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 
@@ -21,22 +21,34 @@ async function hasHead(root: string): Promise<boolean> {
   return res.code === 0
 }
 
+/** Parses `git status --porcelain=v1 -z -b`, where names are never quoted and a rename is followed by its old name. */
+export function parseStatus(output: string): { head: string; entries: { status: string; path: string }[] } {
+  const fields = output.split('\0')
+  const head = fields[0]?.startsWith('## ') ? fields.shift()!.slice(3) : ''
+  const entries: { status: string; path: string }[] = []
+  for (let i = 0; i < fields.length; i++) {
+    if (!fields[i]) continue
+    const status = fields[i].slice(0, 2)
+    entries.push({ status, path: fields[i].slice(3) })
+    if (/[RC]/.test(status)) i++
+  }
+  return { head, entries }
+}
+
 export async function gitStatus(root: string): Promise<GitStatus> {
   const empty: GitStatus = { available: false, isRepo: false, changes: [], commits: [], hasRemote: false, ahead: 0, behind: 0 }
   if (!findExecutable('git')) return empty
   const inside = await runGit(root, ['rev-parse', '--show-toplevel'])
   if (inside.code !== 0) return { ...empty, available: true }
 
-  const status = await git(root, ['status', '--porcelain=v1', '-b', '--untracked-files=all', '--', '.'])
-  const lines = status.split('\n').filter(Boolean)
-  const head = lines[0]?.startsWith('## ') ? lines.shift()!.slice(3) : ''
+  const status = await git(root, ['status', '--porcelain=v1', '-z', '-b', '--untracked-files=all', '--', '.'])
+  const { head, entries } = parseStatus(status)
   const branch = head.replace(/^No commits yet on /, '').split('...')[0].trim()
   const ahead = Number(/ahead (\d+)/.exec(head)?.[1] ?? 0)
   const behind = Number(/behind (\d+)/.exec(head)?.[1] ?? 0)
   // Porcelain paths are relative to the repository root, which may be above the project folder.
-  const prefix = (await git(root, ['rev-parse', '--show-prefix'])).trim()
-  const changes = lines
-    .map((l) => ({ status: l.slice(0, 2), path: l.slice(3).replace(/^"|"$/g, '').split(' -> ').pop()! }))
+  const prefix = (await git(root, ['rev-parse', '--show-prefix'])).replace(/\n$/, '')
+  const changes = entries
     .map((c) => ({ ...c, path: c.path.startsWith(prefix) ? c.path.slice(prefix.length) : c.path }))
     .filter((c) => !c.path.startsWith('.underleaf/'))
 

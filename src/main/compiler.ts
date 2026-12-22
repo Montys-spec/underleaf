@@ -5,6 +5,7 @@ import { latexmkEntries, parseLatexLog } from '../shared/logParser.ts'
 import { compileHints, extractPreambleInfo } from '../shared/texScan.ts'
 import type { CompileResult, CompileStageEvent, ResolvedCompiler } from '../shared/types.ts'
 import { atomicCopyFile, mapLimit, type Project } from './project.ts'
+import { readTextFile } from './textFile.ts'
 import { TOOL_ENV } from './tools.ts'
 
 const ENGINE_FLAG: Record<ResolvedCompiler, string> = {
@@ -262,7 +263,7 @@ async function preambleNeedsUnicode(project: Project, mainFile: string): Promise
     visited.add(rel)
     let text: string
     try {
-      text = await fs.readFile(project.resolve(rel), 'utf8')
+      text = await readTextFile(project.resolve(rel))
     } catch {
       continue
     }
@@ -296,7 +297,7 @@ async function preambleNeedsUnicode(project: Project, mainFile: string): Promise
  *   override the project's engine when pdflatex is selected.
  */
 export async function resolveTarget(project: Project, activeFile?: string): Promise<{ mainFile: string; compiler: ResolvedCompiler }> {
-  const read = (rel: string) => fs.readFile(project.resolve(rel), 'utf8').then(compileHints, () => null)
+  const read = (rel: string) => readTextFile(project.resolve(rel)).then(compileHints, () => null)
   let mainFile = project.settings.mainFile
   const mode = project.settings.compileTargetMode ?? 'auto'
   if (mode === 'auto' && activeFile?.endsWith('.tex')) {

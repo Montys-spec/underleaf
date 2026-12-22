@@ -10,7 +10,8 @@ import type {
   SearchOptions,
   WordCount
 } from '../shared/types.ts'
-import { atomicWriteFile, mapLimit, type Project } from './project.ts'
+import { mapLimit, type Project } from './project.ts'
+import { readTextFile } from './textFile.ts'
 import { runTool } from './tools.ts'
 
 const TEXT_EXT = /\.(tex|bib|sty|cls|txt|md|bst|bbx|cbx|ltx|dtx|ins|cfg|def|tikz)$/i
@@ -104,7 +105,7 @@ export async function searchProject(
     if (overrides && Object.prototype.hasOwnProperty.call(overrides, file)) {
       return { file, text: overrides[file] }
     }
-    const text = await fs.readFile(project.resolve(file), 'utf8').catch(() => null)
+    const text = await readTextFile(project.resolve(file)).catch(() => null)
     return { file, text }
   })
 
@@ -152,8 +153,7 @@ export async function replaceInProject(
   let replacements = 0
 
   await mapLimit(textFiles, 12, async (file) => {
-    const full = project.resolve(file)
-    const text = await fs.readFile(full, 'utf8').catch(() => null)
+    const text = await readTextFile(project.resolve(file)).catch(() => null)
     if (text === null) return
     let count = 0
     const fileRe = new RegExp(re.source, re.flags)
@@ -165,8 +165,7 @@ export async function replaceInProject(
       return expandReplacement(replacement, fullMatch, groups)
     })
     if (count > 0) {
-      project.markOwnWrite(file)
-      await atomicWriteFile(full, next)
+      await project.writeFileAtomic(file, next)
       changed.push(file)
       replacements += count
     }
@@ -182,7 +181,7 @@ export async function projectSymbols(project: Project): Promise<ProjectSymbols> 
   const symbols: ProjectSymbols = { labels: [], citations: [], files }
   const scanFiles = files.filter((f) => f.endsWith('.tex') || f.endsWith('.bib'))
   const scanned = await mapLimit(scanFiles, 16, async (file) => {
-    const text = await fs.readFile(project.resolve(file), 'utf8').catch(() => '')
+    const text = await readTextFile(project.resolve(file)).catch(() => '')
     if (file.endsWith('.tex')) {
       return { labels: findLabels(text).map((l) => ({ ...l, file })), citations: [] }
     }
@@ -230,7 +229,7 @@ export async function projectOutline(project: Project): Promise<ProjectOutlineIt
     if (depth > 16 || activeStack.has(rel) || (visitedCount.get(rel) ?? 0) > 4) return
     let text: string
     try {
-      text = await fs.readFile(project.resolve(rel), 'utf8')
+      text = await readTextFile(project.resolve(rel))
     } catch {
       return
     }
@@ -277,7 +276,7 @@ export async function projectPreambleContext(project: Project): Promise<ProjectP
     if (depth > 10 || visited.has(rel)) return
     let text: string
     try {
-      text = await fs.readFile(project.resolve(rel), 'utf8')
+      text = await readTextFile(project.resolve(rel))
     } catch {
       return
     }

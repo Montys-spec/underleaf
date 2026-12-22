@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { promises as fs, realpathSync, watch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
+import { encodeLike } from './textFile.ts'
 import type { FileNode, FsChangeEvent, ProjectInfo, ProjectSettings } from '../shared/types.ts'
 
 export const META_DIR = '.underleaf'
@@ -44,12 +45,24 @@ function makeTmpPath(targetPath: string): string {
   return path.join(dir, `${TMP_PREFIX}${process.pid}-${Date.now()}-${rand}`)
 }
 
+/** The real file behind a path, so replacing it keeps symbolic links intact. */
+async function writeTarget(filePath: string): Promise<{ target: string; mode?: number }> {
+  try {
+    const target = await fs.realpath(filePath)
+    return { target, mode: (await fs.stat(target)).mode & 0o7777 }
+  } catch {
+    return { target: filePath }
+  }
+}
+
 /** Writes a file atomically via a sibling temp file and rename, cleaning up on error. */
 export async function atomicWriteFile(filePath: string, data: string | Uint8Array): Promise<void> {
-  const tmp = makeTmpPath(filePath)
+  const { target, mode } = await writeTarget(filePath)
+  const tmp = makeTmpPath(target)
   try {
     await fs.writeFile(tmp, data, typeof data === 'string' ? 'utf8' : undefined)
-    await fs.rename(tmp, filePath)
+    if (mode !== undefined) await fs.chmod(tmp, mode)
+    await fs.rename(tmp, target)
   } catch (err) {
     await fs.unlink(tmp).catch(() => {})
     throw err
@@ -58,10 +71,11 @@ export async function atomicWriteFile(filePath: string, data: string | Uint8Arra
 
 /** Copies a file atomically via a sibling temp file and rename, cleaning up on error. */
 export async function atomicCopyFile(srcPath: string, destPath: string): Promise<void> {
-  const tmp = makeTmpPath(destPath)
+  const { target } = await writeTarget(destPath)
+  const tmp = makeTmpPath(target)
   try {
     await fs.copyFile(srcPath, tmp)
-    await fs.rename(tmp, destPath)
+    await fs.rename(tmp, target)
   } catch (err) {
     await fs.unlink(tmp).catch(() => {})
     throw err
@@ -172,11 +186,11 @@ export class Project {
     return path.relative(this.root, full).split(path.sep).join('/')
   }
 
-  /** Atomically writes a project file and suppresses the resulting watcher echo. */
+  /** Atomically writes a project file in its existing encoding, without echoing the change back. */
   async writeFileAtomic(rel: string, content: string): Promise<void> {
     const full = this.resolve(rel)
     this.markOwnWrite(rel)
-    await atomicWriteFile(full, content)
+    await atomicWriteFile(full, await encodeLike(full, content))
   }
 
   async readTree(dir = this.root, visited = new Set<string>([this.root])): Promise<FileNode[]> {
