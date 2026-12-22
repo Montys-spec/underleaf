@@ -69,6 +69,8 @@ export interface LogEntry {
   line?: number
   /** Extra context lines from the log, e.g. the `l.12 ...` excerpt. */
   context?: string
+  /** One friendly sentence that explains the message. */
+  hint?: string
 }
 
 /** A latexmk configuration file that belongs to the project; it is a program latexmk runs. */
@@ -101,6 +103,8 @@ export interface CompileResult {
   compiler: ResolvedCompiler
   /** Where the PDF was copied next to its source, relative to the project root. */
   savedPdf?: string
+  /** True when nothing was built because LaTeX is not installed. */
+  missingTex?: boolean
   /** The project's own build script, when it was skipped because it has not been allowed yet. */
   blockedScript?: BuildScript
 }
@@ -233,6 +237,8 @@ export interface UnderleafApi {
   getInitialProject(): Promise<ProjectInfo | null>
   closeProject(): Promise<void>
   refreshProject(): Promise<ProjectInfo>
+  /** Adds a template's files to the open project, which must not have any LaTeX files yet. */
+  addTemplate(templateId: string): Promise<ProjectInfo>
 
   readFile(path: string): Promise<string>
   readBinary(path: string): Promise<Uint8Array>
@@ -253,6 +259,8 @@ export interface UnderleafApi {
   saveSettings(settings: ProjectSettings): Promise<ProjectSettings>
   /** Allows the open project to run its own build script or git commands. */
   trustProject(grant: TrustGrant): Promise<void>
+  /** Whether the LaTeX tools needed to make PDFs are installed. */
+  hasLatex(): Promise<boolean>
   /** Builds `activeFile` if it is a complete document (or names its root), else the main file. */
   compile(activeFile?: string, savePdf?: boolean): Promise<CompileResult>
   stopCompile(): Promise<void>
@@ -306,6 +314,8 @@ export interface UnderleafApi {
   /** Tells the app the page is handling the close, so it is not forced after a timeout. */
   holdClose(): void
   confirmClose(): void
+  /** Asks the window to close; open files are saved first. */
+  closeWindow(): void
 }
 
 export type MenuCommand =
@@ -334,3 +344,7 @@ export type MenuCommand =
   | 'prev-error'
   | 'pdf-search'
   | 'git'
+  | 'find'
+  | 'mode-code'
+  | 'mode-visual'
+  | 'shortcuts'

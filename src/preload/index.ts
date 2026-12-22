@@ -16,6 +16,7 @@ const api: UnderleafApi = {
   getInitialProject: () => ipcRenderer.invoke('project:initial'),
   closeProject: () => ipcRenderer.invoke('project:close'),
   refreshProject: () => ipcRenderer.invoke('project:refresh'),
+  addTemplate: (templateId) => ipcRenderer.invoke('project:addTemplate', templateId),
 
   readFile: (p) => ipcRenderer.invoke('fs:read', p),
   readBinary: (p) => ipcRenderer.invoke('fs:readBinary', p),
@@ -30,6 +31,7 @@ const api: UnderleafApi = {
 
   saveSettings: (s) => ipcRenderer.invoke('project:saveSettings', s),
   trustProject: (grant) => ipcRenderer.invoke('project:trust', grant),
+  hasLatex: () => ipcRenderer.invoke('compile:hasLatex'),
   compile: (activeFile?: string, savePdf?: boolean) => ipcRenderer.invoke('compile:run', activeFile, savePdf),
   stopCompile: () => ipcRenderer.invoke('compile:stop'),
   clearCache: () => ipcRenderer.invoke('compile:clearCache'),
@@ -80,7 +82,8 @@ const api: UnderleafApi = {
     return () => ipcRenderer.removeListener('app:before-close', listener)
   },
   holdClose: () => ipcRenderer.send('app:hold-close'),
-  confirmClose: () => ipcRenderer.send('app:confirm-close')
+  confirmClose: () => ipcRenderer.send('app:confirm-close'),
+  closeWindow: () => ipcRenderer.send('app:close-window')
 }
 
 contextBridge.exposeInMainWorld('underleaf', api)
