@@ -22,7 +22,10 @@ abstract class RevealWidget extends WidgetType {
     // Positions shift as the document changes; ask the view where this widget is now.
     placeCursorOnClick(dom, view, () => {
       try {
-        return view.posAtDOM(dom) + this.offsetInside()
+        // A block starts with the line's indentation, which is not part of the source it stands for.
+        const from = view.posAtDOM(dom)
+        const indent = /^[ \t]*/.exec(view.state.sliceDoc(from, view.state.doc.lineAt(from).to))![0].length
+        return from + indent + this.offsetInside()
       } catch {
         return this.revealAt
       }

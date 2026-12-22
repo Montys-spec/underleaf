@@ -1,6 +1,8 @@
-import { type EditorState, type Extension, type Range, RangeSet, StateEffect, StateField } from '@codemirror/state'
-import { Decoration, type DecorationSet, EditorView } from '@codemirror/view'
+import { deleteCharBackward, deleteCharForward, deleteGroupBackward, deleteGroupForward, deleteLineBoundaryBackward, deleteLineBoundaryForward, deleteToLineEnd } from '@codemirror/commands'
+import { EditorSelection, EditorState, type Extension, Prec, type Range, RangeSet, StateEffect, StateField, type Text, type Transaction, type TransactionSpec } from '@codemirror/state'
+import { type Command, Decoration, type DecorationSet, EditorView, type KeyBinding, keymap } from '@codemirror/view'
 import { parseVisual, type VisualDoc, type VNode } from '@shared/visualParse'
+import { bodyStart, cleanDeletion, type DeleteUnit, planDelete, quietStart, selectionInPreamble } from './edits'
 import { macrosKeyFor, renderInline } from './render'
 import {
   BulletWidget,
@@ -69,6 +71,22 @@ function roman(n: number): string {
   return out
 }
 
+/** True when [from, to) covers whole lines (ignoring surrounding whitespace), so it can be a block. */
+function wholeLines(doc: Text, from: number, to: number): boolean {
+  const a = doc.lineAt(from)
+  const b = doc.lineAt(to)
+  return doc.sliceString(a.from, from).trim() === '' && doc.sliceString(to, b.to).trim() === ''
+}
+
+/** Nodes drawn as blocks when they fill their lines, which hides the indentation around them too. */
+const BLOCKS = new Set<VNode['kind']>(['rule', 'include', 'table', 'float', 'maketitle'])
+
+/** Where the cursor must be for a node to show its source: anywhere its widget would cover. */
+function touchRange(doc: Text, node: VNode): { from: number; to: number } {
+  if (!(BLOCKS.has(node.kind) || (node.kind === 'math' && node.display)) || !wholeLines(doc, node.from, node.to)) return node
+  return { from: doc.lineAt(node.from).from, to: doc.lineAt(node.to).to }
+}
+
 /**
  * Computes a compact signature of which visual nodes (or their lines, for line-scoped nodes)
  * are currently touched by the selection. If unchanged across cursor moves, `build()` can be skipped.
@@ -79,7 +97,7 @@ function touchedSignature(state: EditorState, parse: VisualDoc, preambleOpen: bo
   let sig = ''
   let skipUntil = 0
   if (parse.preamble) {
-    const inPreamble = sel.some((r) => r.to > 0 && r.from <= parse.preamble!.to)
+    const inPreamble = selectionInPreamble(state, parse)
     sig += inPreamble ? 'P1:' : 'P0:'
     if (!preambleOpen && !inPreamble) {
       skipUntil = doc.lineAt(parse.preamble.to).to
@@ -100,8 +118,9 @@ function touchedSignature(state: EditorState, parse: VisualDoc, preambleOpen: bo
     } else if (n.kind === 'layout') {
       if (selLineRanges.some((lr) => lr.from <= n.to && lr.to >= n.from)) sig += `${i}L,`
       if (sel.some((r) => r.from <= n.to && r.to >= n.from)) sig += `${i}N,`
-    } else if (sel.some((r) => r.from <= n.to && r.to >= n.from)) {
-      sig += `${i},`
+    } else {
+      const { from, to } = touchRange(doc, n)
+      if (sel.some((r) => r.from <= to && r.to >= from)) sig += `${i},`
     }
   }
   return sig
@@ -132,14 +151,8 @@ function build(
     const line = doc.lineAt(pos)
     ranges.push(Decoration.line({ class: cls, attributes: style ? { style } : undefined }).range(line.from))
   }
-  /** True when [from, to) covers whole lines (ignoring surrounding whitespace), so it can be a block. */
-  const wholeLines = (from: number, to: number) => {
-    const a = doc.lineAt(from)
-    const b = doc.lineAt(to)
-    return text(a.from, from).trim() === '' && text(to, b.to).trim() === ''
-  }
   const block = (from: number, to: number, widget: Decoration['spec']['widget']) => {
-    if (wholeLines(from, to)) {
+    if (wholeLines(doc, from, to)) {
       const a = doc.lineAt(from)
       const b = doc.lineAt(to)
       replace(a.from, b.to, Decoration.replace({ widget, block: true }))
@@ -153,14 +166,11 @@ function build(
   if (parse.preamble) {
     const { from, to } = parse.preamble
     const lastLine = doc.lineAt(to)
-    const toggle = (view: EditorView) => view.dispatch({ effects: togglePreamble.of(!view.state.field(visualField).preambleOpen) })
-    // A cursor resting at the very start (where documents open) does not unfold it.
-    const inPreamble = sel.some((r) => r.to > 0 && r.from <= to)
-    if (!preambleOpen && !inPreamble) {
-      replace(from, lastLine.to, Decoration.replace({ widget: new PreambleWidget(lastLine.number, false, toggle), block: true }))
+    if (!preambleOpen && !selectionInPreamble(state, parse)) {
+      replace(from, lastLine.to, Decoration.replace({ widget: new PreambleWidget(lastLine.number, false, toggleFold), block: true }))
       skipUntil = lastLine.to
     } else {
-      ranges.push(Decoration.widget({ widget: new PreambleWidget(lastLine.number, true, toggle), block: true, side: -1 }).range(0))
+      ranges.push(Decoration.widget({ widget: new PreambleWidget(lastLine.number, true, toggleFold), block: true, side: -1 }).range(0))
       for (let l = 1; l <= lastLine.number; l++) ranges.push(Decoration.line({ class: 'cm-v-preamble-line' }).range(doc.line(l).from))
     }
   }
@@ -204,7 +214,8 @@ function build(
   for (let idx = 0; idx < nodes.length; idx++) {
     const node = nodes[idx]
     if (node.from < skipUntil) continue
-    const isTouched = touched(node.from, node.to)
+    const reach = touchRange(doc, node)
+    const isTouched = touched(reach.from, reach.to)
 
     switch (node.kind) {
       case 'section': {
@@ -354,7 +365,7 @@ function build(
           ranges.push(Decoration.mark({ class: 'cm-v-env-source' }).range(node.from, node.to))
           break
         }
-        const alone = wholeLines(node.from, node.to)
+        const alone = wholeLines(doc, node.from, node.to)
         if (isTitlepage) {
           const widget = new TitlepageDividerWidget(node.kind === 'begin' ? 'start' : 'end', node.from)
           if (alone) replace(line.from, line.to, Decoration.replace({ widget, block: true }))
@@ -483,6 +494,92 @@ const visualField = StateField.define<VisualState>({
   provide: (f) => [EditorView.decorations.from(f, (v) => v.decorations), EditorView.atomicRanges.of((view) => view.state.field(f).atomic)]
 })
 
+/** Whether the preamble currently shows as a single line. */
+export function preambleFolded(state: EditorState): boolean {
+  const value = state.field(visualField, false)
+  return Boolean(value?.parse.preamble) && !value!.preambleOpen && !selectionInPreamble(state, value!.parse)
+}
+
+/** Opens or closes the preamble. Closing takes the cursor out of it, or it would stay open. */
+export function toggleFold(view: EditorView): void {
+  const { parse } = view.state.field(visualField)
+  const open = !preambleFolded(view.state)
+  view.dispatch({
+    effects: togglePreamble.of(!open),
+    selection: open && selectionInPreamble(view.state, parse) ? { anchor: quietStart(view.state, parse) } : undefined
+  })
+}
+
+/** Where the cursor goes when a document opens in the visual editor, or null to leave it. */
+export function initialCursor(state: EditorState): number | null {
+  const parse = state.field(visualField, false)?.parse
+  const { empty, head } = state.selection.main
+  return parse?.preamble && empty && head === 0 ? quietStart(state, parse) : null
+}
+
+function deleting(forward: boolean, unit: DeleteUnit, fallback: Command, limit?: (view: EditorView) => number): Command {
+  return (view) => {
+    const { state } = view
+    if (state.readOnly) return false
+    const plan = planDelete(state, state.field(visualField).parse, forward, unit, limit?.(view))
+    if (plan === null) return fallback(view)
+    if (plan !== 'nothing') view.dispatch(plan)
+    return true
+  }
+}
+
+const boundary = (forward: boolean) => (view: EditorView) => view.moveToLineBoundary(view.state.selection.main, forward).head
+
+export const visualKeymap: readonly KeyBinding[] = [
+  { key: 'Backspace', run: deleting(false, 'char', deleteCharBackward), shift: deleting(false, 'char', deleteCharBackward) },
+  { key: 'Delete', run: deleting(true, 'char', deleteCharForward) },
+  { key: 'Mod-Backspace', mac: 'Alt-Backspace', run: deleting(false, 'word', deleteGroupBackward) },
+  { key: 'Mod-Delete', mac: 'Alt-Delete', run: deleting(true, 'word', deleteGroupForward) },
+  { mac: 'Mod-Backspace', run: deleting(false, 'line', deleteLineBoundaryBackward, boundary(false)) },
+  { mac: 'Mod-Delete', run: deleting(true, 'line', deleteLineBoundaryForward, boundary(true)) },
+  { mac: 'Ctrl-h', run: deleting(false, 'char', deleteCharBackward) },
+  { mac: 'Ctrl-d', run: deleting(true, 'char', deleteCharForward) },
+  { mac: 'Ctrl-Alt-h', run: deleting(false, 'word', deleteGroupBackward) },
+  { mac: 'Ctrl-k', run: deleting(true, 'line', deleteToLineEnd) }
+]
+
+/**
+ * Guards edits that do not come from the commands above: nothing the user cannot see is
+ * deleted, and typing over or cutting a selection never leaves half a command behind.
+ */
+function guard(tr: Transaction): Transaction | TransactionSpec | readonly TransactionSpec[] {
+  const state = tr.startState
+  const value = state.field(visualField, false)
+  if (!value) return tr
+  const { parse } = value
+  if (!tr.docChanged) {
+    // Moving to the top of the document means the top of the page, not of the folded preamble.
+    if (!tr.isUserEvent('select') || !tr.selection?.main.empty || tr.selection.main.head !== 0 || !preambleFolded(state) || tr.selection.ranges.length > 1) return tr
+    return [tr, { selection: EditorSelection.cursor(bodyStart(state, parse)), sequential: true }]
+  }
+  if (parse.preamble && preambleFolded(state) && (tr.isUserEvent('delete') || tr.isUserEvent('move'))) {
+    let hits = false
+    tr.changes.iterChangedRanges((from) => void (hits ||= from < parse.preamble!.to))
+    if (hits) return { selection: EditorSelection.cursor(bodyStart(state, parse)), scrollIntoView: true }
+  }
+  const sel = state.selection
+  if (sel.ranges.length > 1 || sel.main.empty || tr.isUserEvent('input.type.compose')) return tr
+  if (!(tr.isUserEvent('delete.cut') || tr.isUserEvent('input.type') || tr.isUserEvent('input.paste'))) return tr
+  const { from, to } = sel.main
+  const edits: { from: number; to: number; insert: Text }[] = []
+  tr.changes.iterChanges((fromA, toA, _fromB, _toB, insert) => void edits.push({ from: fromA, to: toA, insert }))
+  if (edits.length !== 1 || edits[0].from !== from || edits[0].to !== to) return tr
+  const spans = cleanDeletion(state, parse, from, to, sel.main)
+  if (!spans.length || (spans.length === 1 && spans[0].from === from && spans[0].to === to)) return tr
+  const insert = edits[0].insert
+  return {
+    changes: spans.map((s, i) => ({ from: s.from, to: s.to, insert: i === 0 ? insert : undefined })),
+    selection: EditorSelection.cursor(spans[0].from + insert.length),
+    scrollIntoView: true,
+    userEvent: tr.isUserEvent('delete') ? 'delete.cut' : tr.isUserEvent('input.paste') ? 'input.paste' : 'input.type'
+  }
+}
+
 /** The visual editor extension. `images` loads pictures; `getProjectMacros` supplies thesis preamble macros; `onOpenInclude` opens `\input`/`\include` targets. */
 export function visualEditor(
   images: ImageSource,
@@ -492,5 +589,5 @@ export function visualEditor(
   imageSource = images
   if (getProjectMacros) projectMacrosGetter = getProjectMacros
   openIncludeHandler = onOpenInclude
-  return [visualField, EditorView.editorAttributes.of({ class: 'cm-visual' })]
+  return [visualField, Prec.high(keymap.of(visualKeymap)), EditorState.transactionFilter.of(guard), EditorView.editorAttributes.of({ class: 'cm-visual' })]
 }
