@@ -70,6 +70,11 @@ export function indexText(runs: readonly TextRun[]): TextIndex {
     for (const raw of run.str) {
       const start = at
       at += raw.length
+      // Plain letters are nearly everything; skip the Unicode rules for them.
+      if (!accent && !lineBreak && /^[a-zA-Z0-9.,]$/.test(raw) && chars[chars.length - 1] !== '-') {
+        push(raw.toLowerCase(), start, at)
+        continue
+      }
       if (/\s/.test(raw)) {
         flushAccent()
         if (!lineBreak) space(start, at)
