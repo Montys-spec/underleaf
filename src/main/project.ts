@@ -93,6 +93,15 @@ export function buildNamespace(relPath: string): string {
   return `${stem}-${hash}`
 }
 
+/** Explains why a file could not be written, without system error codes. */
+function saveProblem(err: unknown): string {
+  const { code, message } = err as NodeJS.ErrnoException
+  if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') return 'you do not have permission to change files in this folder.'
+  if (code === 'ENOSPC') return 'the disk is full.'
+  if (code === 'ENOENT') return 'its folder no longer exists.'
+  return message
+}
+
 function safeRealpathSync(p: string): string {
   try {
     return realpathSync(p)
@@ -190,7 +199,11 @@ export class Project {
   async writeFileAtomic(rel: string, content: string): Promise<void> {
     const full = this.resolve(rel)
     this.markOwnWrite(rel)
-    await atomicWriteFile(full, await encodeLike(full, content))
+    try {
+      await atomicWriteFile(full, await encodeLike(full, content))
+    } catch (err) {
+      throw new Error(`Could not save "${rel}": ${saveProblem(err)}`)
+    }
   }
 
   async readTree(dir = this.root, visited = new Set<string>([this.root])): Promise<FileNode[]> {

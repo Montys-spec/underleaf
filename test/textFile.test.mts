@@ -63,6 +63,12 @@ test('saving through a symbolic link keeps the link and the file permissions', a
   })
 })
 
+test('a failed save explains the problem in plain words', async () => {
+  await withProject(async (p) => {
+    await assert.rejects(p.writeFileAtomic('gone/a.tex', 'x'), /Could not save "gone\/a\.tex": its folder no longer exists\./)
+  })
+})
+
 test('git status reads names with spaces, umlauts, arrows and renames', async () => {
   assert.deepEqual(parseStatus('## main...origin/main [ahead 1]\0R  neu b.tex\0alt a.tex\0?? x -> y.tex\0'), {
     head: 'main...origin/main [ahead 1]',
