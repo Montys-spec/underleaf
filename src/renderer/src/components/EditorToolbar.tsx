@@ -1,6 +1,6 @@
 import { redo, undo } from '@codemirror/commands'
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { currentHeading, HEADINGS, insertFigure, insertLink, insertList, insertMath, insertReference, insertTable, setHeading, toggleCommand } from '../editor/commands'
+import { currentHeading, headingsFor, insertFigure, insertLink, insertList, insertMath, insertReference, insertTable, setHeading, toggleCommand } from '../editor/commands'
 import type { EditorManager } from '../editor/manager'
 import { BulletListIcon, ImageIcon, LinkIcon, NumberListIcon, QuoteIcon, RedoIcon, TableIcon, TagIcon, UndoIcon, UploadIcon } from './icons'
 
@@ -62,7 +62,7 @@ export const EditorToolbar = memo(function EditorToolbar({ manager, mode, images
           onMouseDown={(e) => e.stopPropagation()}
           onChange={(e) => setHeading(view, e.target.value)}
         >
-          {HEADINGS.map((h) => (
+          {headingsFor(view.state).map((h) => (
             <option key={h.value} value={h.value}>
               {h.label}
             </option>

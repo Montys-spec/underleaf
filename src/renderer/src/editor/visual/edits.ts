@@ -445,3 +445,90 @@ export function liftItem(state: EditorState, parse: VisualDoc, item: VNode, curs
     userEvent: 'delete.backward'
   }
 }
+
+const INDENT = /^[ \t]*/
+
+/** The innermost list around a position, with its item there. */
+export function itemAt(parse: VisualDoc, pos: number): { item: Extract<VNode, { kind: 'item' }>; begin: VNode; end: VNode } | null {
+  let list: [VNode, VNode] | null = null
+  for (const [a, b] of envPairs(parse.nodes)) if (a.kind === 'begin' && a.list && a.to <= pos && b.from >= pos && (!list || a.from > list[0].from)) list = [a, b]
+  if (!list) return null
+  // The last item before the cursor may sit in a nested list that has ended already.
+  const own = parse.nodes.filter((n): n is Extract<VNode, { kind: 'item' }> => n.kind === 'item' && n.from > list![0].from && n.to <= pos)
+  const item = own.findLast((n) => n.depth === own[0].depth)
+  return item ? { item, begin: list[0], end: list[1] } : null
+}
+
+/**
+ * Plans Enter: a new bullet inside lists, a new line below a heading rather than inside its
+ * braces, and bold text that ends (or is split) at the break, since \textbf cannot span
+ * paragraphs. With `listsOnly`, as in the code editor, only the end of an item counts.
+ */
+export function planEnter(state: EditorState, parse: VisualDoc, listsOnly = false): EditPlan {
+  const { main, ranges } = state.selection
+  if (ranges.length !== 1 || !main.empty) return null
+  const slice = (a: number, b: number) => state.sliceDoc(a, b)
+  const c = main.head
+  const line = state.doc.lineAt(c)
+  const indent = INDENT.exec(line.text)![0]
+  const insert = (from: number, to: number, text: string, cursor = text.length): TransactionSpec => ({
+    changes: { from, to, insert: text },
+    selection: EditorSelection.cursor(from + cursor),
+    scrollIntoView: true,
+    userEvent: 'input'
+  })
+
+  let pos = c
+  let close = ''
+  let reopen = ''
+  const around: { node: VNode; w: Wrapper }[] = []
+  for (const node of parse.nodes) {
+    if (node.from >= c) break
+    if (node.to <= c) continue
+    const w = wrapperOf(node, slice)
+    if (w && c >= w.contentFrom && c <= w.contentTo) around.unshift({ node, w })
+    // Inside code, math, a table or a command: a plain line break.
+    else if (node.kind !== 'float') return null
+  }
+  if (listsOnly && slice(c, line.to).trim() !== '') return null
+
+  if (!listsOnly) {
+    for (const { node, w } of around) {
+      if (node.kind === 'styled') continue
+      if (node.kind === 'section') {
+        let after = w.to
+        for (const n of parse.nodes) if (n.kind === 'label' && n.from === after) after = n.to
+        const title = slice(w.contentFrom, w.contentTo)
+        if (title.trim() === '') return { ...insert(w.from, w.to, ''), userEvent: 'delete' }
+        if (pos <= w.contentFrom) return insert(w.from, w.from, `\n${indent}`, 1 + indent.length + c - w.from)
+        const tail = slice(pos, w.contentTo)
+        if (tail.trim() === '') return insert(after, after, `\n${indent}`)
+        const head = `${close}${slice(w.contentTo, w.to)}${slice(w.to, after)}\n${indent}`
+        return insert(pos, after, `${head}${reopen}${tail.trimStart()}`, head.length + reopen.length)
+      }
+      if (slice(pos, w.contentTo).trim() === '' && !close) pos = w.to
+      else if (slice(w.contentFrom, pos).trim() === '' && !close) pos = w.from
+      else if (node.kind === 'format') {
+        close += slice(w.contentTo, w.to)
+        reopen = slice(w.from, w.contentFrom) + reopen
+      } else return null
+    }
+  }
+
+  const at = itemAt(parse, pos)
+  if (at && !parse.nodes.some((n) => (n.kind === 'begin' || n.kind === 'end') && n.from >= at.item.to && n.to <= pos)) {
+    const { item, end } = at
+    const next = parse.nodes.find((n) => n.from >= item.to && (n.kind === 'item' || n.kind === 'begin' || n === end))
+    if (next && next.kind !== 'begin' && slice(item.to, next.from).trim() === '' && item.label === undefined) {
+      const lifted = liftItem(state, parse, item, c)
+      if (lifted) return lifted
+    }
+    const itemLine = state.doc.lineAt(item.from)
+    const marker = `${close}\n${INDENT.exec(itemLine.text)![0]}\\item${item.list === 'description' ? '[] ' : ' '}`
+    const space = INDENT.exec(slice(pos, state.doc.lineAt(pos).to))![0].length
+    return insert(pos, pos + space, marker + reopen, item.list === 'description' ? marker.length - 2 : undefined)
+  }
+  if (listsOnly || (pos === c && !close)) return null
+  const text = `${close}\n${indent}`
+  return insert(pos, pos + INDENT.exec(slice(pos, state.doc.lineAt(pos).to))![0].length, text + reopen)
+}

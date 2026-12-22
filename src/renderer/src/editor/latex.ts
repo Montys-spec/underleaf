@@ -20,7 +20,7 @@ import {
 } from '@codemirror/view'
 import { tags as t } from '@lezer/highlight'
 import { findLatexFoldEndLine, stripComment } from '@shared/texScan'
-import { toggleCommand } from './commands'
+import { continueList, toggleCommand } from './commands'
 import { spellChecker, type LanguageGetter } from './spell'
 
 export const latexLanguage = StreamLanguage.define(stex)
@@ -211,7 +211,7 @@ export function baseExtensions(hooks: EditorHooks, syntax: EditorSyntax): Extens
       { key: 'Mod-b', run: (v) => (toggleCommand(v, 'textbf'), true) },
       { key: 'Mod-i', run: (v) => (toggleCommand(v, 'textit'), true) },
       { key: 'Mod-/', run: toggleComment },
-      ...(isLatex ? [{ key: 'Enter', run: autoCloseEnvironment }] : []),
+      ...(isLatex ? [{ key: 'Enter', run: autoCloseEnvironment }, { key: 'Enter', run: continueList }] : []),
       ...closeBracketsKeymap,
       ...defaultKeymap,
       ...searchKeymap,

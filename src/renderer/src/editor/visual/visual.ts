@@ -2,7 +2,7 @@ import { deleteCharBackward, deleteCharForward, deleteGroupBackward, deleteGroup
 import { EditorSelection, EditorState, type Extension, Prec, type Range, RangeSet, StateEffect, StateField, type Text, type Transaction, type TransactionSpec } from '@codemirror/state'
 import { type Command, Decoration, type DecorationSet, EditorView, type KeyBinding, keymap } from '@codemirror/view'
 import { parseVisual, type VisualDoc, type VNode } from '@shared/visualParse'
-import { bodyStart, cleanDeletion, type DeleteUnit, planDelete, quietStart, selectionInPreamble } from './edits'
+import { bodyStart, cleanDeletion, type DeleteUnit, planDelete, planEnter, quietStart, selectionInPreamble } from './edits'
 import { macrosKeyFor, renderInline } from './render'
 import {
   BulletWidget,
@@ -530,7 +530,16 @@ function deleting(forward: boolean, unit: DeleteUnit, fallback: Command, limit?:
 
 const boundary = (forward: boolean) => (view: EditorView) => view.moveToLineBoundary(view.state.selection.main, forward).head
 
+function enter(view: EditorView): boolean {
+  const { state } = view
+  const plan = state.readOnly ? null : planEnter(state, state.field(visualField).parse)
+  if (plan === null) return false
+  if (plan !== 'nothing') view.dispatch(plan)
+  return true
+}
+
 export const visualKeymap: readonly KeyBinding[] = [
+  { key: 'Enter', run: enter },
   { key: 'Backspace', run: deleting(false, 'char', deleteCharBackward), shift: deleting(false, 'char', deleteCharBackward) },
   { key: 'Delete', run: deleting(true, 'char', deleteCharForward) },
   { key: 'Mod-Backspace', mac: 'Alt-Backspace', run: deleting(false, 'word', deleteGroupBackward) },
