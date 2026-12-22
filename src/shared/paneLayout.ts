@@ -1,5 +1,5 @@
 /** Narrowest useful width of the editor and of the PDF pane. */
-export const MIN_PANE = 280
+export const MIN_PANE = 300
 export const MIN_SIDEBAR = 170
 export const MAX_SIDEBAR = 520
 
@@ -29,7 +29,7 @@ export function pdfToolbarLayout(width: number): PdfToolbarLayout {
     find: width >= 570,
     sync: width >= 540,
     saveLabel: width >= 460,
-    recompileLabel: width >= 370
+    recompileLabel: width >= 410
   }
 }
 

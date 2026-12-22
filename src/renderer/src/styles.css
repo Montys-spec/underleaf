@@ -611,6 +611,13 @@ kbd {
 .pdf-header > .spacer {
   flex-shrink: 1;
 }
+/* A note beside the page number gives way before any button does. */
+.pdf-header > .pdf-outdated {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .btn-compile {
   height: 28px;
   min-width: 0;
