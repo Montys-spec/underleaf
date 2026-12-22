@@ -169,7 +169,7 @@ test('discard trashes files that were never committed and restores committed one
     await git('add', '-A')
     await gitDiscard(root, 'new name.tex', trash)
     assert.match(await read('old.tex'), /^old/)
-    assert.deepEqual(trashed, ['thesis.tex', 'new name.tex'])
+    assert.deepEqual(trashed, ['thesis.tex', 'ch[1].tex', 'new name.tex'])
   })
 })
 

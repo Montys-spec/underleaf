@@ -115,17 +115,21 @@ export async function gitUnstage(root: string, file: string): Promise<void> {
   }
 }
 
-/** Reverts a file to the last commit. Files that were never committed go to the Trash instead. */
+/** Reverts a file to the last commit, or removes it if it was never committed. The discarded version goes to the Trash. */
 export async function gitDiscard(root: string, file: string, trash: (abs: string) => Promise<void>): Promise<void> {
+  const abs = path.resolve(root, file)
+  const trashCurrent = async () => {
+    if (await fs.lstat(abs).catch(() => null)) await trash(abs)
+  }
   if (await inHead(root, file)) {
+    await trashCurrent()
     await git(root, ['checkout', 'HEAD', '--', file])
     return
   }
   const from = await renamedFrom(root, file)
   const tracked = await runGit(root, ['ls-files', '--error-unmatch', '--', file])
   if (tracked.code === 0) await git(root, ['rm', '-q', '--cached', '-f', '--', file])
-  const abs = path.resolve(root, file)
-  if (await fs.lstat(abs).catch(() => null)) await trash(abs)
+  await trashCurrent()
   if (from && (await inHead(root, from))) await git(root, ['checkout', 'HEAD', '--', from])
 }
 

@@ -1486,7 +1486,7 @@ export function Workspace({ initial, onLeave }: Props) {
                         title: 'Discard changes',
                         message: (
                           <p>
-                            Discard all uncommitted changes in <b>{path}</b>? Untracked files are moved to Trash; tracked edits are reverted to HEAD.
+                            Discard your changes to <b>{path}</b> since the last commit? The current version is moved to the Trash.
                           </p>
                         ),
                         confirmLabel: 'Discard',
