@@ -5,16 +5,22 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
-      # Type checks and tests need no Electron binary, so skip install scripts.
+      # None of these steps need the Electron binary, so skip install scripts.
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
+      - name: Bundle the app
+        run: npx electron-vite build
