@@ -1,0 +1,30 @@
+(./main.tex
+LaTeX2e <2025-11-01>
+L3 programming layer <2026-01-19>
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/article.cls
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/size10.clo
+)
+) (/usr/local/texlive/2026/texmf-dist/tex/latex/l3backend/l3backend-pdftex.def
+) (.underleaf/build/main-f6709830/main.aux)
+
+ (./ch/ä b.tex)
+Runaway argument?
+{Über die Größe der \emph {Dinge} und \par mehr. 
+./main.tex:4: File ended while scanning use of \textbf .
+<inserted text> 
+                \par 
+l.4 \input{ch/ä b}
+                   
+I suspect you have forgotten a `}', causing me
+to read past where you wanted me to stop.
+I'll try to recover; but if the error is serious,
+you'd better type `E' or `X' now and fix your file.
+
+[1
+
+{/usr/local/texlive/2026/texmf-var/fonts/map/pdftex/updmap/pdftex.map}] (.underleaf/build/main-f6709830/main.aux)
+ ***********
+LaTeX2e <2025-11-01>
+L3 programming layer <2026-01-19>
+ ***********
+ ) 

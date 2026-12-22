@@ -1,0 +1,125 @@
+(./main.tex
+LaTeX2e <2025-11-01>
+L3 programming layer <2026-01-19>
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/article.cls
+(/usr/local/texlive/2026/texmf-dist/tex/latex/base/size10.clo
+)
+) (/usr/local/texlive/2026/texmf-dist/tex/latex/fontspec/fontspec.sty (/usr/local/texlive/2026/texmf-dist/tex/latex/l3packages/xparse/xparse.sty (/usr/local/texlive/2026/texmf-dist/tex/latex/l3kernel/expl3.sty
+ (/usr/local/texlive/2026/texmf-dist/tex/latex/l3backend/l3backend-xetex.def
+))
+)
+ (/usr/local/texlive/2026/texmf-dist/tex/latex/fontspec/fontspec-xetex.sty
+ (/usr/local/texlive/2026/texmf-dist/tex/latex/base/fontenc.sty
+) (/usr/local/texlive/2026/texmf-dist/tex/latex/fontspec/fontspec.cfg)))
+
+./main.tex:3: Package fontspec Error: 
+(fontspec)                The font "Nope Font XYZ" cannot be found; this may
+(fontspec)                be but usually is not a fontspec bug. Either there
+(fontspec)                is a typo in the font name/file, the font is not
+(fontspec)                installed (correctly), or there is a bug in the
+(fontspec)                underlying font loading engine (XeTeX/luaotfload).
+
+For immediate help type H <return>.
+ ...         installed (correctly), or there is a bug in the^^J(fontspec)                underlying font loading engine (XeTeX/luaotfload).^^J^^JFor immediate help type H <return>\use_none:n                                                
+                                                                                                                                                                                                                                              
+l.3 \begin
+          {document}
+
+A font might not be found for many reasons.
+ Check the spelling, where the font is installed etc. etc.
+
+ When in doubt, ask someone for help!
+
+
+
+(fontspec)             Could not resolve font "Nope Font XYZ/BI" (it probably
+(fontspec)             doesn't exist).
+
+
+(fontspec)             Could not resolve font "Nope Font XYZ/B" (it probably
+(fontspec)             doesn't exist).
+
+
+(fontspec)             Could not resolve font "Nope Font XYZ/I" (it probably
+(fontspec)             doesn't exist).
+
+
+./main.tex:3: Package fontspec Error: 
+(fontspec)                The font "Nope Font XYZ" cannot be found; this may
+(fontspec)                be but usually is not a fontspec bug. Either there
+(fontspec)                is a typo in the font name/file, the font is not
+(fontspec)                installed (correctly), or there is a bug in the
+(fontspec)                underlying font loading engine (XeTeX/luaotfload).
+
+For immediate help type H <return>.
+ ...         installed (correctly), or there is a bug in the^^J(fontspec)                underlying font loading engine (XeTeX/luaotfload).^^J^^JFor immediate help type H <return>\use_none:n                                                
+                                                                                                                                                                                                                                              
+l.3 \begin
+          {document}
+
+A font might not be found for many reasons.
+ Check the spelling, where the font is installed etc. etc.
+
+ When in doubt, ask someone for help!
+
+
+
+./main.tex:3: Package fontspec Error: 
+(fontspec)                The font "Nope Font XYZ" cannot be found; this may
+(fontspec)                be but usually is not a fontspec bug. Either there
+(fontspec)                is a typo in the font name/file, the font is not
+(fontspec)                installed (correctly), or there is a bug in the
+(fontspec)                underlying font loading engine (XeTeX/luaotfload).
+
+For immediate help type H <return>.
+ ...         installed (correctly), or there is a bug in the^^J(fontspec)                underlying font loading engine (XeTeX/luaotfload).^^J^^JFor immediate help type H <return>\use_none:n                                                
+                                                                                                                                                                                                                                              
+l.3 \begin
+          {document}
+
+A font might not be found for many reasons.
+ Check the spelling, where the font is installed etc. etc.
+
+ When in doubt, ask someone for help!
+
+
+
+(fontspec)             Font family 'NopeFontXYZ(0)' created for font 'Nope
+(fontspec)             Font XYZ' with options [Ligatures=TeX].
+(fontspec)              
+(fontspec)              This font family consists of the following NFSS
+(fontspec)             series/shapes:
+(fontspec)              
+(fontspec)             - 'normal' (m/n) with NFSS spec.: <->"Nope Font XYZ"
+(fontspec)             - 'small caps'  (m/sc) with NFSS spec.: <->"Nope Font
+(fontspec)             XYZ"
+
+./main.tex:3: Font TU/NopeFontXYZ(0)/m/n/10="Nope Font XYZ" at 10.0pt not loadable: Metric (TFM) file or installed font not found.
+<to be read again> 
+                   relax 
+l.3 \begin
+          {document}
+I wasn't able to read the size data for this font,
+so I will ignore the font specification.
+[Wizards can fix TFM files using TFtoPL/PLtoTF.]
+You might try inserting a different font spec;
+e.g., type `I\font<same font id>=<substitute font name>'.
+
+(.underleaf/build/main-f6709830/main.aux)
+
+
+(fontspec)             Adjusting the maths setup (use [no-math] to avoid
+(fontspec)             this).
+
+
+Missing character: There is no H ("48) in font nullfont!
+Missing character: There is no i ("69) in font nullfont!
+Missing character: There is no 1 ("31) in font nullfont!
+[1
+
+] (.underleaf/build/main-f6709830/main.aux)
+ ***********
+LaTeX2e <2025-11-01>
+L3 programming layer <2026-01-19>
+ ***********
+ ) 
