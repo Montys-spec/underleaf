@@ -2092,7 +2092,7 @@ code {
 }
 .cm-v-cite {
   background: var(--accent-soft);
-  color: var(--accent-text);
+  color: var(--accent);
 }
 .cm-v-cite::before {
   content: '[';

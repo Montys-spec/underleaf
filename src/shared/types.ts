@@ -69,7 +69,7 @@ export interface LogEntry {
   line?: number
   /** Extra context lines from the log, e.g. the `l.12 ...` excerpt. */
   context?: string
-  /** One friendly sentence that explains the message. */
+  /** One plain sentence on what the message means and what to do about it. */
   hint?: string
 }
 
@@ -89,8 +89,14 @@ export interface TrustGrant {
 
 export interface CompileResult {
   status: 'success' | 'failure' | 'cancelled'
-  /** True when a PDF exists after this run (it may still contain errors). */
+  /** True when this run made a PDF (it may still contain errors). */
   hasPdf: boolean
+  /** True when this run made none, but the PDF of an earlier build can still be shown. */
+  pdfOutdated?: boolean
+  /** True when no LaTeX installation was found. */
+  missingTex?: boolean
+  /** Project files the build read, relative to the project root. */
+  inputs?: string[]
   pdfPath?: string
   entries: LogEntry[]
   rawLog: string
@@ -103,8 +109,6 @@ export interface CompileResult {
   compiler: ResolvedCompiler
   /** Where the PDF was copied next to its source, relative to the project root. */
   savedPdf?: string
-  /** True when nothing was built because LaTeX is not installed. */
-  missingTex?: boolean
   /** The project's own build script, when it was skipped because it has not been allowed yet. */
   blockedScript?: BuildScript
 }
