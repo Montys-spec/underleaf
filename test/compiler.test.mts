@@ -90,6 +90,11 @@ test('a fatal error keeps the last good PDF, and failures always say something',
     assert.deepEqual([cause?.file, cause?.line], ['main.tex', 1])
     assert.ok(cause?.hint)
 
+    // Reported as "main.tex:1:  ==> Fatal error" instead of "!  ==> Fatal error".
+    await write(`\\documentclass{article}\\usepackage{nosuchpackage}\\begin{document}Hi\\end{document}\n`)
+    const missing = await build()
+    assert.deepEqual([missing.status, missing.hasPdf, missing.pdfOutdated], ['failure', false, true])
+
     await write(doc(''))
     const empty = await build()
     assert.equal(empty.status, 'failure')

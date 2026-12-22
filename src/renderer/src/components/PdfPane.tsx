@@ -294,7 +294,7 @@ export const PdfPane = memo(function PdfPane(props: Props) {
           <>
             {result?.pdfOutdated && (
               <span className="pdf-outdated" title="The latest build failed, so this is the PDF from the last one that worked">
-                Outdated
+                {layout.recompileLabel ? 'Outdated' : 'Old'}
               </span>
             )}
             {canView && canGoBack && (

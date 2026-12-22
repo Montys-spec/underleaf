@@ -266,7 +266,7 @@ export class CompileRunner {
     const preview = previewPdfPath(outDir, mainFile)
     const exists = (file: string) => fs.access(file).then(() => true, () => false)
     // After a fatal error the file on disk, if any, belongs to an earlier build.
-    const hasPdf = !missingTex && !/^(?:!  ==> Fatal error occurred|No pages of output)/m.test(rawLog) && (await exists(pdfPath))
+    const hasPdf = !missingTex && !/^(?:(?:!|.*:\d+:) +==> Fatal error occurred|No pages of output)/m.test(rawLog) && (await exists(pdfPath))
     if (hasPdf && !cancelled) await updatePreview(pdfPath, preview)
 
     if (missingTex) {
